@@ -191,24 +191,17 @@ where
         Box::pin(stream! {
             let stream = self;
             futures::pin_mut!(stream);
-            let mut state: HashMap<String, ()> = HashMap::new();
-            let mut state_order = KeyRecency::new();
-            let mut item_count = 0u64;
 
+            // All state lives in the configured store, reached through the
+            // StateAccess handed to the closure — TTL, bounds and backend all
+            // come from the StateConfig. (This used to also keep a unit-valued
+            // HashMap<String, ()> with LRU bookkeeping and periodic "eviction"
+            // of nothing: pure overhead that never touched the real store.)
             while let Some(item) = StreamExt::next(&mut stream).await {
                 let key = match key_extractor.extract_key(&item) {
                     Ok(key) => key,
                     Err(e) => { yield Err(e); continue; }
                 };
-
-                // Periodic cleanup and resource tracking
-                item_count += 1;
-                if item_count % CLEANUP_INTERVAL == 0 {
-                    evict_oldest_entries(&mut state, &mut state_order, MAX_HASHMAP_KEYS);
-                }
-
-                state_order.touch(&key);
-                state.entry(key.clone()).or_insert(());
 
                 let state_access = StateAccess::new(storage.clone(), key);
                 match f(item, state_access).await {
@@ -269,6 +262,18 @@ where
     }
 
     /// Apply a stateful fold operation
+    /// Fold per key, with the accumulator persisted in the configured state
+    /// store.
+    ///
+    /// The accumulator IS the state: it is loaded from the store before each
+    /// event and written back after, so every [`StateConfig`] knob genuinely
+    /// applies — `ttl` expires idle accumulators (the next event restarts from
+    /// `initial`), `max_size` bounds them, and a custom storage backend holds
+    /// them. Previously the accumulator lived in a private side HashMap: the
+    /// TTL never expired it, `max_size` never bounded it, and the
+    /// `StateAccess` handed to the closure wrote to a DIFFERENT state world
+    /// than the fold read. The closure no longer receives a `StateAccess` for
+    /// that reason — the machinery owns the state now.
     fn stateful_fold_rs2<F, R>(
         self,
         config: StateConfig,
@@ -280,13 +285,12 @@ where
         F: FnMut(
                 R,
                 T,
-                StateAccess,
             ) -> std::pin::Pin<
                 Box<dyn std::future::Future<Output = Result<R, StateError>> + Send>,
             > + Send
             + Sync
             + 'static,
-        R: Send + Sync + Clone + 'static,
+        R: Send + Sync + Clone + Serialize + for<'de> Deserialize<'de> + 'static,
         Self: Sized,
     {
         let storage = config.create_storage_arc();
@@ -294,9 +298,6 @@ where
         Box::pin(stream! {
             let stream = self;
             futures::pin_mut!(stream);
-            let mut accumulators: HashMap<String, R> = HashMap::new();
-            let mut accumulator_order = KeyRecency::new();
-            let mut item_count = 0u64;
 
             while let Some(item) = StreamExt::next(&mut stream).await {
                 let key = match key_extractor.extract_key(&item) {
@@ -304,29 +305,37 @@ where
                     Err(e) => { yield Err(e); continue; }
                 };
 
-                // Periodic cleanup to prevent memory leaks
-                item_count += 1;
-                if item_count % CLEANUP_INTERVAL == 0 {
-                    evict_oldest_entries(&mut accumulators, &mut accumulator_order, MAX_HASHMAP_KEYS);
-                }
-
-                accumulator_order.touch(&key);
-                let acc = accumulators.entry(key.clone()).or_insert_with(|| initial.clone());
                 let state_access = StateAccess::new(storage.clone(), key);
+                let acc: R = match state_access.get().await {
+                    Some(bytes) => match serde_json::from_slice(&bytes) {
+                        Ok(acc) => acc,
+                        Err(e) => { yield Err(StateError::Serialization(e)); continue; }
+                    },
+                    None => initial.clone(),
+                };
 
-                match f(acc.clone(), item, state_access).await {
+                match f(acc, item).await {
                     Ok(new_acc) => {
-                        *acc = new_acc.clone();
+                        let bytes = match serde_json::to_vec(&new_acc) {
+                            Ok(bytes) => bytes,
+                            Err(e) => { yield Err(StateError::Serialization(e)); continue; }
+                        };
+                        if let Err(e) = state_access.set(&bytes).await {
+                            yield Err(StateError::Storage(e.to_string()));
+                            continue;
+                        }
                         yield Ok(new_acc);
                     }
                     Err(e) => yield Err(e),
                 }
             }
-
         })
     }
 
     /// Apply a stateful reduce operation
+    /// Reduce per key. Same persistence contract as
+    /// [`StatefulStreamExt::stateful_fold_rs2`]: the accumulator lives in the
+    /// configured state store, governed by the config's TTL and bounds.
     fn stateful_reduce_rs2<F, R>(
         self,
         config: StateConfig,
@@ -338,13 +347,12 @@ where
         F: FnMut(
                 R,
                 T,
-                StateAccess,
             ) -> std::pin::Pin<
                 Box<dyn std::future::Future<Output = Result<R, StateError>> + Send>,
             > + Send
             + Sync
             + 'static,
-        R: Send + Sync + Clone + 'static,
+        R: Send + Sync + Clone + Serialize + for<'de> Deserialize<'de> + 'static,
         Self: Sized,
     {
         let storage = config.create_storage_arc();
@@ -352,9 +360,6 @@ where
         Box::pin(stream! {
             let stream = self;
             futures::pin_mut!(stream);
-            let mut accumulators: HashMap<String, R> = HashMap::new();
-            let mut accumulator_order = KeyRecency::new();
-            let mut item_count = 0u64;
 
             while let Some(item) = StreamExt::next(&mut stream).await {
                 let key = match key_extractor.extract_key(&item) {
@@ -362,25 +367,30 @@ where
                     Err(e) => { yield Err(e); continue; }
                 };
 
-                // Periodic cleanup to prevent memory leaks
-                item_count += 1;
-                if item_count % CLEANUP_INTERVAL == 0 {
-                    evict_oldest_entries(&mut accumulators, &mut accumulator_order, MAX_HASHMAP_KEYS);
-                }
-
-                accumulator_order.touch(&key);
-                let acc = accumulators.entry(key.clone()).or_insert_with(|| initial.clone());
                 let state_access = StateAccess::new(storage.clone(), key);
+                let acc: R = match state_access.get().await {
+                    Some(bytes) => match serde_json::from_slice(&bytes) {
+                        Ok(acc) => acc,
+                        Err(e) => { yield Err(StateError::Serialization(e)); continue; }
+                    },
+                    None => initial.clone(),
+                };
 
-                match f(acc.clone(), item, state_access).await {
+                match f(acc, item).await {
                     Ok(new_acc) => {
-                        *acc = new_acc.clone();
+                        let bytes = match serde_json::to_vec(&new_acc) {
+                            Ok(bytes) => bytes,
+                            Err(e) => { yield Err(StateError::Serialization(e)); continue; }
+                        };
+                        if let Err(e) = state_access.set(&bytes).await {
+                            yield Err(StateError::Storage(e.to_string()));
+                            continue;
+                        }
                         yield Ok(new_acc);
                     }
                     Err(e) => yield Err(e),
                 }
             }
-
         })
     }
 
@@ -1126,6 +1136,46 @@ impl StateAccess {
 
     pub async fn set(&self, value: &[u8]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.storage.set(&self.key, value).await
+    }
+
+    /// Read this key's state deserialized as `T`.
+    ///
+    /// `Ok(None)` means absent — never written, or expired past the TTL.
+    /// Present-but-unparsable bytes are a real problem (corruption, or a
+    /// schema change without migration) and surface as
+    /// `Err(StateError::Serialization)` rather than being silently treated as
+    /// absent — swallowing them would quietly reset state.
+    pub async fn get_as<T: for<'de> Deserialize<'de>>(&self) -> Result<Option<T>, StateError> {
+        match self.storage.get(&self.key).await {
+            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Write `value` as this key's state, serialized.
+    pub async fn set_as<T: Serialize>(&self, value: &T) -> Result<(), StateError> {
+        let bytes = serde_json::to_vec(value)?;
+        self.storage
+            .set(&self.key, &bytes)
+            .await
+            .map_err(|e| StateError::Storage(e.to_string()))
+    }
+
+    /// Load-or-default, transform, persist, return the new value — the whole
+    /// read-modify-write cycle in one call:
+    ///
+    /// ```ignore
+    /// let count: u64 = state.update(0, |n| n + 1).await?;
+    /// ```
+    pub async fn update<T, F>(&self, default: T, f: F) -> Result<T, StateError>
+    where
+        T: Serialize + for<'de> Deserialize<'de>,
+        F: FnOnce(T) -> T,
+    {
+        let current = self.get_as::<T>().await?.unwrap_or(default);
+        let next = f(current);
+        self.set_as(&next).await?;
+        Ok(next)
     }
 }
 

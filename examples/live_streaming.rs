@@ -90,7 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  Processing time: {:?}", metrics.processing_time);
 
     // Shutdown the streaming service
-    streaming_service.shutdown().await;
+    streaming_service.shutdown();
     println!("Streaming service shut down");
 
     // Wait a moment for the metrics monitor to finish

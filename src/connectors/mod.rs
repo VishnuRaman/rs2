@@ -7,7 +7,7 @@ pub mod kafka_connector;
 
 // Re-export main types
 pub use connection_errors::{ConnectorError, ConnectorResult};
-pub use stream_connector::{BidirectionalConnector, CommonConfig, StreamConnector};
+pub use stream_connector::{BidirectionalConnector, CommonConfig, HealthStatus, StreamConnector};
 
 // Re-export connector implementations
 pub use kafka_connector::KafkaConnector;

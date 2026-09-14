@@ -3,6 +3,7 @@
 //! Run with: `cargo run --example backpressure_strategies`
 
 use futures_util::stream::StreamExt;
+use futures_util::TryStreamExt;
 use rs2_stream::rs2::*;
 use std::time::{Duration, Instant};
 
@@ -46,17 +47,41 @@ async fn main() {
     println!("  produced 2000, received {}", got.len());
     println!("  first values: {:?}\n", &got[..got.len().min(5)]);
 
-    println!("=== Error strategy (bounded channel) ===");
-    let out = auto_backpressure_error(fast_source(20), 8)
-        .collect::<Vec<_>>()
+    println!("=== Error: fails instead of blocking or dropping ===");
+    // A buffer larger than the source can never overflow, so this completes.
+    let ok: Vec<u32> = try_auto_backpressure_error(fast_source(20), 64)
+        .try_collect()
+        .await
+        .expect("a 64-slot buffer cannot overflow on 20 items");
+    println!("  20 items through a 64-slot buffer: {} received", ok.len());
+    assert_eq!(ok.len(), 20);
+
+    // Undersized buffer plus a slow consumer: the overflow is reported rather
+    // than silently blocking (Block) or silently discarding (DropOldest/Newest).
+    let out: Vec<_> = try_auto_backpressure_error(fast_source(2000), 8)
+        .then(|item| async move {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            item
+        })
+        .collect()
         .await;
-    println!("  received {}\n", out.len());
+    let delivered = out.iter().filter(|r| r.is_ok()).count();
+    match out.last() {
+        Some(Err(e)) => println!("  2000 items through an 8-slot buffer: {} delivered, then {}", delivered, e),
+        other => panic!("expected an overflow error, got {:?}", other),
+    }
+    assert!(delivered < 2000, "nothing overflowed");
+    assert_eq!(out.iter().filter(|r| r.is_err()).count(), 1, "one failure, at the end");
+    println!();
 
     println!("=== via config: pick a strategy declaratively ===");
     for strategy in [
         BackpressureStrategy::Block,
         BackpressureStrategy::DropOldest,
         BackpressureStrategy::DropNewest,
+        // Through this signature `Error` cannot fail — `RS2Stream<O>` has
+        // nowhere to put the error — so it blocks. Use
+        // `try_auto_backpressure_error` above for the fail-fast behaviour.
         BackpressureStrategy::Error,
     ] {
         let config = BackpressureConfig {

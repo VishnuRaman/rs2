@@ -33,9 +33,37 @@ pub enum BackpressureStrategy {
     DropNewest,
     /// Block producer until consumer catches up
     Block,
-    /// Fail fast when buffer is full
+    /// Fail fast when the buffer is full.
+    ///
+    /// Only [`try_auto_backpressure_error`] can honour this, because a failure
+    /// has to be expressible in the output type. Through [`auto_backpressure`],
+    /// whose signature is `RS2Stream<O> -> RS2Stream<O>`, there is nowhere to
+    /// put the error and this behaves as [`BackpressureStrategy::Block`].
     Error,
 }
+
+/// Raised by [`try_auto_backpressure_error`] when the buffer overflows.
+///
+/// The only backpressure outcome that is a failure rather than a policy: the
+/// consumer fell far enough behind that the producer had nowhere to put an
+/// item and the caller asked to be told rather than to block or drop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackpressureError {
+    /// The buffer size that was exceeded.
+    pub buffer_size: usize,
+}
+
+impl std::fmt::Display for BackpressureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "backpressure buffer of {} items overflowed",
+            self.buffer_size
+        )
+    }
+}
+
+impl std::error::Error for BackpressureError {}
 
 /// Configuration for automatic backpressure
 #[derive(Debug, Clone)]
@@ -699,7 +727,10 @@ where
         },
         BackpressureStrategy::DropOldest => auto_backpressure_drop_oldest(s, config.buffer_size),
         BackpressureStrategy::DropNewest => auto_backpressure_drop_newest(s, config.buffer_size),
-        BackpressureStrategy::Error => auto_backpressure_error(s, config.buffer_size),
+        // `RS2Stream<O>` cannot carry a failure, so this arm cannot fail fast.
+        // It blocks, which is the safe reading of "do not lose data", and
+        // `try_auto_backpressure_error` is the one that actually errors.
+        BackpressureStrategy::Error => auto_backpressure_block(s, config.buffer_size),
     }
 }
 
@@ -723,6 +754,16 @@ where
     O: Send + 'static,
 {
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Same rule as `BackpressureConfig::watermarks()`, so the two entry points
+    // agree. They used to disagree: the config path rejected an unusable pair
+    // and fell back, while calling this directly accepted anything —
+    // `low >= high` silently disabled pausing altogether (the producer resumed
+    // the instant it paused), and `high > buffer_size` let the buffer grow past
+    // the size the caller asked for.
+    if low >= high || high > buffer_size {
+        return auto_backpressure_block(s, buffer_size);
+    }
 
     struct Shared<O> {
         items: Mutex<std::collections::VecDeque<O>>,
@@ -803,6 +844,9 @@ where
                     yield item;
                 }
                 None => {
+                    // Register before reading the flag; see the note in
+                    // `auto_backpressure_dropping`.
+                    let notified = shared.ready.notified();
                     if shared.source_done.load(Ordering::Acquire) {
                         // Re-check under the lock: the producer may have pushed
                         // between our pop and reading the flag.
@@ -813,7 +857,7 @@ where
                         }
                     } else {
                         shared.space.notify_waiters();
-                        shared.ready.notified().await;
+                        notified.await;
                     }
                 }
             }
@@ -894,6 +938,11 @@ where
 {
     use std::sync::atomic::Ordering;
 
+    // A capacity of zero has no useful reading. Unclamped, drop-newest
+    // discarded every item ever produced — the stream came out empty — and
+    // drop-oldest degenerated to holding exactly one item.
+    let buffer_size = buffer_size.max(1);
+
     let buffer = DropBuffer::new();
     let producer = Arc::clone(&buffer);
 
@@ -934,6 +983,13 @@ where
             match item {
                 Some(item) => yield item,
                 None => {
+                    // Register interest BEFORE reading `source_done`.
+                    // `notify_waiters()` wakes only already-registered waiters
+                    // and stores no permit, so checking the flag first leaves a
+                    // window where the producer can finish, notify nobody, and
+                    // leave this task waiting forever. Registering first means
+                    // any such notification is delivered to this future.
+                    let notified = buffer.ready.notified();
                     if buffer.source_done.load(Ordering::Acquire) {
                         // Re-check under the lock: the producer may have pushed
                         // between our pop and reading the flag.
@@ -943,7 +999,7 @@ where
                             None => break,
                         }
                     } else {
-                        buffer.ready.notified().await;
+                        notified.await;
                     }
                 }
             }
@@ -968,30 +1024,88 @@ where
     auto_backpressure_dropping(s, buffer_size, false)
 }
 
-/// Automatic backpressure that errors when buffer is full
+/// Backpressure that blocks the producer when the buffer is full.
+///
+/// Despite the name this never errors, and never did: it awaits a bounded send,
+/// so it is [`auto_backpressure_block`] under another name. `RS2Stream<O>` has
+/// nowhere to put a failure.
+///
+/// Use [`try_auto_backpressure_error`] for the fail-fast behaviour this name
+/// promises, or [`auto_backpressure_block`] if blocking is what you wanted.
+#[deprecated(
+    since = "0.4.0",
+    note = "never errored; it blocks. Use `try_auto_backpressure_error` to fail \
+            fast, or `auto_backpressure_block` for the behaviour this actually has."
+)]
 pub fn auto_backpressure_error<O>(s: RS2Stream<O>, buffer_size: usize) -> RS2Stream<O>
 where
     O: Send + 'static,
 {
+    auto_backpressure_block(s, buffer_size)
+}
+
+/// Backpressure that fails when the buffer overflows.
+///
+/// The producer never waits. If the consumer has fallen far enough behind that
+/// the buffer is full, the item cannot be accepted, and rather than blocking
+/// (as [`auto_backpressure_block`] does) or discarding it (as the dropping
+/// strategies do) the stream reports the overflow.
+///
+/// Items already buffered are still delivered — nothing accepted is thrown
+/// away — and the stream then ends with a single
+/// `Err(`[`BackpressureError`]`)`. Consume it with `TryStreamExt`:
+///
+/// ```no_run
+/// # use rs2_stream::rs2::*;
+/// # use futures_util::TryStreamExt;
+/// # async fn f() -> Result<(), BackpressureError> {
+/// let items: Vec<u32> = try_auto_backpressure_error(from_iter(0..1000u32), 64)
+///     .try_collect()
+///     .await?;
+/// # Ok(()) }
+/// ```
+pub fn try_auto_backpressure_error<O>(
+    s: RS2Stream<O>,
+    buffer_size: usize,
+) -> RS2Stream<Result<O, BackpressureError>>
+where
+    O: Send + 'static,
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::mpsc;
 
-    let (tx, mut rx) = mpsc::channel(buffer_size);
+    // A zero-capacity channel cannot accept anything, which would make every
+    // stream fail on its first item.
+    let capacity = buffer_size.max(1);
+    let (tx, mut rx) = mpsc::channel(capacity);
+    let overflowed = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&overflowed);
 
     spawn(async move {
         pin_mut!(s);
         while let Some(item) = s.next().await {
-            if tx.send(item).await.is_err() {
-                break;
+            // `try_send`, not `send`: awaiting here is exactly the blocking
+            // this strategy exists to avoid.
+            match tx.try_send(item) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    flag.store(true, Ordering::Release);
+                    break;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => break,
             }
         }
     });
 
     stream! {
         while let Some(item) = rx.recv().await {
-            yield item;
+            yield Ok(item);
+        }
+        if overflowed.load(Ordering::Acquire) {
+            yield Err(BackpressureError { buffer_size: capacity });
         }
     }
-        .boxed()
+    .boxed()
 }
 
 // ================================
@@ -1355,7 +1469,16 @@ where
         let mut latest_item: Option<O> = None;
         let mut timer_handle: Option<tokio::task::JoinHandle<()>> = None;
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        // Every timer is stamped with the generation of the item that armed
+        // it, and a notification only counts if its generation is current.
+        // Abort alone cannot prevent a stale notification: a timer that has
+        // already fired has its message queued (abort cannot unsend), and one
+        // that is mid-send on another worker completes the send after any
+        // drain. Either way the stale message used to emit the NEXT item with
+        // zero quiet period; carrying the generation makes staleness explicit
+        // instead of racing the scheduler.
+        let mut generation: u64 = 0;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
 
         loop {
             tokio::select! {
@@ -1366,12 +1489,14 @@ where
                                 handle.abort();
                             }
 
+                            generation += 1;
                             latest_item = Some(item);
 
+                            let g = generation;
                             let tx_clone = tx.clone();
                             timer_handle = Some(tokio::spawn(async move {
                                 tokio::time::sleep(duration).await;
-                                let _ = tx_clone.send(()).await;
+                                let _ = tx_clone.send(g).await;
                             }));
                         },
                         None => {
@@ -1382,10 +1507,14 @@ where
                         }
                     }
                 },
-                _ = rx.recv() => {
-                    if let Some(item) = latest_item.take() {
-                        yield item;
+                fired = rx.recv() => {
+                    if fired == Some(generation) {
+                        if let Some(item) = latest_item.take() {
+                            yield item;
+                        }
                     }
+                    // A mismatched generation is a timer whose item was
+                    // superseded — ignore it.
                 }
             }
         }
@@ -1590,11 +1719,55 @@ where
 }
 
 /// Back-pressure-aware rate limiting via bounded channel (legacy)
-pub fn rate_limit_backpressure<O>(s: RS2Stream<O>, capacity: usize) -> RS2Stream<O>
+/// Limit throughput to at most `items` per `per`, blocking — never dropping.
+///
+/// Fixed-window rate limiting: up to `items` pass immediately within each
+/// window of `per`; the next item then waits for the window to roll over. A
+/// stream idle for longer than a window starts fresh with a full burst
+/// allowance. Backpressure is the pull model itself — while this waits, the
+/// upstream is simply not polled.
+///
+/// Contrast with [`metered`], which spaces items *evenly* (one per interval,
+/// no bursts), and [`throttle`], its per-item cousin. Historical note: this
+/// function used to take `(stream, capacity)` and did no rate limiting at all
+/// — it was `auto_backpressure_block` under a misleading name. The signature
+/// change makes every old call a compile error rather than a silent behaviour
+/// change.
+pub fn rate_limit_backpressure<O>(s: RS2Stream<O>, items: usize, per: Duration) -> RS2Stream<O>
 where
     O: Send + 'static,
 {
-    auto_backpressure_block(s, capacity)
+    // Zero items per window can never emit; clamp like the other combinators.
+    let items = items.max(1);
+    stream! {
+        pin_mut!(s);
+        let mut window_start: Option<tokio::time::Instant> = None;
+        let mut in_window: usize = 0;
+
+        while let Some(item) = s.next().await {
+            let now = tokio::time::Instant::now();
+            match window_start {
+                None => window_start = Some(now),
+                Some(start) if now.duration_since(start) >= per => {
+                    // Idle past the window: start fresh with a full allowance.
+                    window_start = Some(now);
+                    in_window = 0;
+                }
+                _ => {}
+            }
+
+            if in_window == items {
+                let next = window_start.unwrap() + per;
+                tokio::time::sleep_until(next).await;
+                window_start = Some(next);
+                in_window = 0;
+            }
+
+            in_window += 1;
+            yield item;
+        }
+    }
+    .boxed()
 }
 
 /// Emit at most one element per `rate`, without dropping any
@@ -1632,7 +1805,12 @@ where
         .boxed()
 }
 
-/// Create a rs2_stream that emits values at a fixed rate
+/// Create a rs2_stream that emits values at a fixed rate.
+///
+/// The first item is emitted immediately; the period elapses *between* items.
+/// (FS2's `fixedDelay` makes the opposite choice and sleeps before the first
+/// element — if you want that, prepend the delay with
+/// [`emit_after`] + [`concat`], or `tokio::time::sleep` before subscribing.)
 pub fn tick<O>(period: Duration, item: O) -> RS2Stream<O>
 where
     O: Clone + Send + 'static,

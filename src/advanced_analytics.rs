@@ -211,7 +211,14 @@ fn within_window(a: SystemTime, b: SystemTime, window: Duration) -> bool {
 /// Configuration for time-windowed joins
 #[derive(Debug, Clone)]
 pub struct TimeJoinConfig {
+    /// Maximum distance between two events' timestamps for them to join.
+    /// The bound is inclusive.
     pub window_size: Duration,
+    /// Extra grace, on top of `window_size`, before a buffered event is
+    /// evicted — how far out of order events may arrive and still be matched.
+    ///
+    /// Raising it widens the join's memory; it never widens which pairs match,
+    /// which `window_size` alone decides.
     pub watermark_delay: Duration,
 }
 
@@ -353,8 +360,20 @@ where
             since_evict += 1;
             if since_evict >= EVICT_INTERVAL {
                 since_evict = 0;
+                // Evict only what can no longer match. An event may still
+                // arrive out of order behind the watermark, so the bound is the
+                // window plus `watermark_delay` — the same "how late may an
+                // event be" grace the field means in `TimeWindowConfig`. It was
+                // declared, defaulted to 10s, and never read: buffers were
+                // pruned exactly at the window edge, so an out-of-order event
+                // arriving after an eviction pass silently lost its match no
+                // matter how much delay the caller allowed for.
+                //
                 // `checked_sub`: the watermark can sit near the epoch.
-                if let Some(min_time) = watermark.checked_sub(config.window_size) {
+                if let Some(min_time) = watermark
+                    .checked_sub(config.window_size)
+                    .and_then(|t| t.checked_sub(config.watermark_delay))
+                {
                     prune(&mut buffer1, min_time);
                     prune(&mut buffer2, min_time);
                 }

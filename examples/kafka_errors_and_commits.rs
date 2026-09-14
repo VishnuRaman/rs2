@@ -30,7 +30,11 @@ async fn main() {
     };
 
     let connector = KafkaConnector::new(&brokers);
-    if <KafkaConnector as StreamConnector<Event>>::health_check(&connector).await.is_err() {
+    if !<KafkaConnector as StreamConnector<Event>>::health_check(&connector)
+        .await
+        .map(|h| h.healthy)
+        .unwrap_or(false)
+    {
         println!("Could not reach Kafka at {} — skipping the live section.\n", brokers);
         explain();
         return;

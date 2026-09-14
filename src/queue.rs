@@ -10,6 +10,7 @@ use futures_util::StreamExt;
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::Mutex as SyncMutex;
 use tokio::sync::{mpsc, Mutex};
 
 /// Error types for Queue operations
@@ -49,13 +50,17 @@ impl std::error::Error for QueueError {}
 #[derive(Clone)]
 pub enum Queue<T> {
     Bounded {
-        sender: Arc<Mutex<Option<mpsc::Sender<T>>>>,
+        // The sender slot is a sync mutex: no path awaits while holding it
+        // (enqueue clones the sender out first), which is also what lets
+        // `try_enqueue` and `close` be honest sync fns. The receiver stays an
+        // async mutex — `dequeue` genuinely holds it across `recv().await`.
+        sender: Arc<SyncMutex<Option<mpsc::Sender<T>>>>,
         receiver: Arc<Mutex<Option<mpsc::Receiver<T>>>>,
         capacity: usize,
         len: Arc<AtomicUsize>,
     },
     Unbounded {
-        sender: Arc<Mutex<Option<mpsc::UnboundedSender<T>>>>,
+        sender: Arc<SyncMutex<Option<mpsc::UnboundedSender<T>>>>,
         receiver: Arc<Mutex<Option<mpsc::UnboundedReceiver<T>>>>,
         len: Arc<AtomicUsize>,
     },
@@ -69,7 +74,7 @@ where
     pub fn bounded(capacity: usize) -> Self {
         let (sender, receiver) = mpsc::channel(capacity);
         Queue::Bounded {
-            sender: Arc::new(Mutex::new(Some(sender))),
+            sender: Arc::new(SyncMutex::new(Some(sender))),
             receiver: Arc::new(Mutex::new(Some(receiver))),
             capacity,
             len: Arc::new(AtomicUsize::new(0)),
@@ -80,7 +85,7 @@ where
     pub fn unbounded() -> Self {
         let (sender, receiver) = mpsc::unbounded_channel();
         Queue::Unbounded {
-            sender: Arc::new(Mutex::new(Some(sender))),
+            sender: Arc::new(SyncMutex::new(Some(sender))),
             receiver: Arc::new(Mutex::new(Some(receiver))),
             len: Arc::new(AtomicUsize::new(0)),
         }
@@ -90,22 +95,29 @@ where
     pub async fn enqueue(&self, item: T) -> Result<(), QueueError> {
         match self {
             Queue::Bounded { sender, len, .. } => {
-                let guard = sender.lock().await;
-                match &*guard {
-                    Some(sender) => {
-                        match sender.send(item).await {
-                            Ok(_) => {
-                                len.fetch_add(1, Ordering::Relaxed);
-                                Ok(())
-                            }
-                            Err(_) => Err(QueueError::Disconnected),
-                        }
+                // Clone the sender OUT of the mutex before awaiting. Awaiting
+                // `send` while holding the lock meant a producer parked on a
+                // full queue blocked `close()` (deadlock — shutdown needs the
+                // same mutex) and `try_enqueue` (a "try" that waited). A send
+                // in flight on the clone keeps the channel open past `close()`
+                // just long enough to finish, which is the graceful reading.
+                let sender = {
+                    let guard = sender.lock().unwrap();
+                    match &*guard {
+                        Some(sender) => sender.clone(),
+                        None => return Err(QueueError::Closed),
                     }
-                    None => Err(QueueError::Closed),
+                };
+                match sender.send(item).await {
+                    Ok(_) => {
+                        len.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    }
+                    Err(_) => Err(QueueError::Disconnected),
                 }
             }
             Queue::Unbounded { sender, len, .. } => {
-                let guard = sender.lock().await;
+                let guard = sender.lock().unwrap();
                 match &*guard {
                     Some(sender) => {
                         match sender.send(item) {
@@ -122,11 +134,14 @@ where
         }
     }
 
-    /// Try to enqueue an item without blocking
-    pub async fn try_enqueue(&self, item: T) -> Result<(), QueueError> {
+    /// Try to enqueue an item without blocking.
+    ///
+    /// A plain sync fn: "try" means it never waits, and the signature now says
+    /// so. (It used to be `async` for an async mutex it no longer needs.)
+    pub fn try_enqueue(&self, item: T) -> Result<(), QueueError> {
         match self {
             Queue::Bounded { sender, len, .. } => {
-                let guard = sender.lock().await;
+                let guard = sender.lock().unwrap();
                 match &*guard {
                     Some(sender) => {
                         match sender.try_send(item) {
@@ -142,7 +157,7 @@ where
                 }
             }
             Queue::Unbounded { sender, len, .. } => {
-                let guard = sender.lock().await;
+                let guard = sender.lock().unwrap();
                 match &*guard {
                     Some(sender) => {
                         match sender.send(item) {
@@ -215,16 +230,18 @@ where
         }
     }
 
-    /// Close the queue, preventing further enqueues
-    pub async fn close(&self) {
+    /// Close the queue, preventing further enqueues.
+    ///
+    /// Sync: dropping the stored sender never suspends. Items already queued
+    /// (and any enqueue in flight on a cloned sender) still drain; the
+    /// `dequeue` stream then ends.
+    pub fn close(&self) {
         match self {
             Queue::Bounded { sender, .. } => {
-                let mut guard = sender.lock().await;
-                *guard = None;
+                *sender.lock().unwrap() = None;
             }
             Queue::Unbounded { sender, .. } => {
-                let mut guard = sender.lock().await;
-                *guard = None;
+                *sender.lock().unwrap() = None;
             }
         }
     }
@@ -238,15 +255,17 @@ where
     }
 
     /// Check if the queue is empty
-    pub async fn is_empty(&self) -> bool {
-        self.len().await == 0
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Get the current number of items in the queue
     ///
     /// Reads an atomic counter, so this never blocks — even while a consumer is
-    /// parked inside `dequeue` awaiting the next item.
-    pub async fn len(&self) -> usize {
+    /// parked inside `dequeue` awaiting the next item. It is a plain sync fn
+    /// for the same reason: an `async fn` here promised suspension that could
+    /// never happen, and kept sync contexts from calling it at all.
+    pub fn len(&self) -> usize {
         match self {
             Queue::Bounded { len, .. } => len.load(Ordering::Relaxed),
             Queue::Unbounded { len, .. } => len.load(Ordering::Relaxed),

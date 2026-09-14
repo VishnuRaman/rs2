@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 use crate::error::{StreamError, StreamResult};
-use crate::schema_validation::SchemaValidator;
+use crate::schema_validation::{SchemaError, SchemaValidator};
 use crate::stream_configuration::{BufferConfig, GrowthStrategy};
 use crate::stream_performance_metrics::{HealthThresholds, StreamMetrics};
 use crate::{
@@ -24,11 +24,12 @@ use crate::{
     sample, scan, sliding_window, take, take_while, throttle, timeout, with_metrics,
     with_metrics_sized, zip_with, zip_with_index, BackpressureConfig, RS2Stream,
     chunk_n, eval_tap, group_within, metered, on_finalize, on_finalize_case, ExitCase,
+    try_auto_backpressure_error, BackpressureError,
 };
 
 /// Extension trait providing RS2-like combinators on Streams
 pub trait RS2StreamExt: Stream + Sized + Unpin + Send + 'static {
-    /// Apply automatic backpressure with default configuration
+    /// Apply automatic backpressure with the default configuration
     fn auto_backpressure_rs2(self) -> RS2Stream<Self::Item>
     where
         Self::Item: Send + 'static,
@@ -42,6 +43,23 @@ pub trait RS2StreamExt: Stream + Sized + Unpin + Send + 'static {
         Self::Item: Send + 'static,
     {
         auto_backpressure(self.boxed(), config)
+    }
+
+    /// Apply backpressure that fails instead of blocking or dropping.
+    ///
+    /// The producer never waits: if the buffer is full, the stream delivers what
+    /// it already holds and then ends with `Err(`[`BackpressureError`]`)`.
+    /// [`BackpressureStrategy::Error`](crate::BackpressureStrategy::Error)
+    /// cannot be honoured through [`Self::auto_backpressure_with_rs2`], whose
+    /// item type has nowhere to put a failure.
+    fn try_auto_backpressure_error_rs2(
+        self,
+        buffer_size: usize,
+    ) -> RS2Stream<Result<Self::Item, BackpressureError>>
+    where
+        Self::Item: Send + 'static,
+    {
+        try_auto_backpressure_error(self.boxed(), buffer_size)
     }
 
     /// Map elements of the rs2_stream with a function
@@ -84,7 +102,7 @@ pub trait RS2StreamExt: Stream + Sized + Unpin + Send + 'static {
     /// - ✅ **Simple parallelization**: Don't want to think about optimal concurrency
     /// - ✅ **Balanced workloads**: Each task takes roughly the same time
     /// - ❌ **I/O-bound work**: Use `par_eval_map_rs2` with higher concurrency instead
-    /// - ❌ **Memory-intensive**: May overwhelm system with too many concurrent tasks
+    /// - ❌ **Memory-intensive**: May overwhelm the system with too many concurrent tasks
     ///
     /// # See Also
     ///
@@ -137,7 +155,7 @@ pub trait RS2StreamExt: Stream + Sized + Unpin + Send + 'static {
     /// - ✅ **I/O-bound operations**: Network requests, file operations, database queries
     /// - ✅ **Resource constraints**: Limited memory, connection pools, rate limits
     /// - ✅ **Performance tuning**: Benchmarked optimal concurrency for your workload
-    /// - ✅ **Mixed workloads**: Some tasks much slower/faster than others
+    /// - ✅ **Mixed workloads**: Some tasks are much slower/faster than others
     /// - ❌ **Simple CPU-bound work**: Use `map_parallel_rs2` for automatic optimization
     ///
     /// # Panics
@@ -160,7 +178,7 @@ pub trait RS2StreamExt: Stream + Sized + Unpin + Send + 'static {
         // this used to — produces a future that completes on its first poll, on
         // the polling thread: `buffered` then interleaves futures that have
         // nothing left to interleave. Measured on 8 x 100ms of CPU work across
-        // 16 cores: 800ms before, 108ms after, against an 800ms serial baseline.
+        // 16 cores: 800ms before, 108ms after, against a 800ms serial baseline.
         self.par_eval_map_rs2(concurrency.max(1), move |x| {
             let f = f.clone();
             async move {
@@ -287,8 +305,8 @@ pub trait RS2StreamExt: Stream + Sized + Unpin + Send + 'static {
 
     /// Run multiple streams concurrently and combine their outputs
     ///
-    /// This combinator takes a rs2_stream of streams and a concurrency limit, and runs
-    /// up to n inner streams concurrently. It emits all elements from the inner streams,
+    /// This combinator takes a rs2_stream of streams and a concurrency limit and runs
+    /// up to n inner streams concurrently. It emits all elements from the inner streams
     /// and starts new inner streams as others complete.
     fn par_join_rs2<S, O>(self, concurrency: usize) -> RS2Stream<O>
     where
@@ -639,7 +657,7 @@ pub trait RS2StreamExt: Stream + Sized + Unpin + Send + 'static {
                         GrowthStrategy::Linear(step) => current.saturating_add(step),
                         GrowthStrategy::Exponential(factor) => {
                             // `saturating_sub` below guards factor <= 1.0, which
-                            // previously underflowed and panicked.
+                            // previously underflow and panicked.
                             ((current as f64) * factor) as usize
                         }
                         GrowthStrategy::Fixed => current,
@@ -824,7 +842,7 @@ pub trait RS2StreamExt: Stream + Sized + Unpin + Send + 'static {
         metered(self.boxed(), rate)
     }
 
-    /// Run an action when the stream ends, however it ends (FS2's `onFinalize`)
+    /// Run an action when the stream ends; however, it ends (FS2's `onFinalize`)
     fn on_finalize_rs2<F, Fut>(self, f: F) -> RS2Stream<Self::Item>
     where
         Self::Item: Send + 'static,
@@ -859,40 +877,45 @@ pub trait RS2StreamExt: Stream + Sized + Unpin + Send + 'static {
 
     /// Bracket for resource management
     ///
-    /// This combinator ensures that a resource is properly released after use.
-    /// It takes three parameters:
-    /// 1. A future that acquires a resource
-    /// 2. A function that uses the resource and returns a stream
-    /// 3. A function that releases the resource
-    fn bracket_rs<A, O, St, FAcq, FUse, FRel, R>(
+    /// Run THIS stream between acquiring and releasing a resource.
+    ///
+    /// `acquire` runs first; then the receiver stream is consumed to
+    /// completion; `release(resource)` runs when it ends — including when the
+    /// consumer stops early and drops the stream. The resource is held for the
+    /// stream's lifetime but not handed to it; when the stream itself needs
+    /// the resource to be built, use the free function [`bracket`], whose
+    /// `use_fn` receives it.
+    ///
+    /// This method previously took a `use_fn` and silently discarded its
+    /// receiver — `s.bracket_rs(acq, use_fn, rel)` was `bracket(acq, use_fn,
+    /// rel)` with `s` thrown away. The old three-argument form no longer
+    /// compiles, so no caller can be migrated silently.
+    fn bracket_rs<A, FAcq, FRel, R>(
         self,
         acquire: FAcq,
-        use_fn: FUse,
         release: FRel,
-    ) -> RS2Stream<O>
+    ) -> RS2Stream<Self::Item>
     where
         FAcq: Future<Output = A> + Send + 'static,
-        FUse: FnOnce(A) -> St + Send + 'static,
-        St: Stream<Item = O> + Send + 'static,
         FRel: FnOnce(A) -> R + Send + 'static,
         R: Future<Output = ()> + Send + 'static,
-        O: Send + 'static,
+        Self::Item: Send + 'static,
         A: Clone + Send + 'static,
     {
-        bracket(acquire, use_fn, release)
+        let s = self;
+        bracket(acquire, move |_resource| s, release)
     }
 
     fn with_schema_validation_rs2<V, T>(
         self,
         validator: V,
-    ) -> Pin<Box<dyn futures_util::Stream<Item = T> + Send>>
+    ) -> Pin<Box<dyn Stream<Item = T> + Send>>
     where
         V: SchemaValidator + 'static,
         T: serde::de::DeserializeOwned + Serialize + Send + 'static,
-        Self: futures_util::Stream<Item = T> + Send + 'static,
+        Self: Stream<Item = T> + Send + 'static,
     {
-        use futures_util::StreamExt;
-        let validator = std::sync::Arc::new(validator);
+        let validator = Arc::new(validator);
         self.filter_map(move |item| {
             let validator = validator.clone();
             async move {
@@ -910,6 +933,38 @@ pub trait RS2StreamExt: Stream + Sized + Unpin + Send + 'static {
                         None
                     }
                 }
+            }
+        })
+        .boxed()
+    }
+
+    /// Validate each item against the schema, keeping failures in-band.
+    ///
+    /// The companion to [`Self::with_schema_validation_rs2`], which silently
+    /// DROPS invalid items (logged, unobservable to the pipeline). Here
+    /// nothing is lost: valid items come through as `Ok(item)`, and an item
+    /// that fails serialization or validation comes through as `Err` in its
+    /// original position. Compose with `TryStreamExt`, or route the errors to
+    /// a dead-letter sink — same pattern as
+    /// [`try_auto_backpressure_error`](crate::try_auto_backpressure_error).
+    fn try_with_schema_validation_rs2<V, T>(
+        self,
+        validator: V,
+    ) -> Pin<Box<dyn Stream<Item = Result<T, SchemaError>> + Send>>
+    where
+        V: SchemaValidator + 'static,
+        T: serde::de::DeserializeOwned + Serialize + Send + 'static,
+        Self: Stream<Item = T> + Send + 'static,
+    {
+
+        let validator = Arc::new(validator);
+        self.then(move |item| {
+            let validator = validator.clone();
+            async move {
+                let bytes = serde_json::to_vec(&item)
+                    .map_err(|e| SchemaError::ParseError(e.to_string()))?;
+                validator.validate(&bytes).await?;
+                Ok(item)
             }
         })
         .boxed()

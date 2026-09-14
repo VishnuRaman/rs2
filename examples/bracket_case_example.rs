@@ -75,18 +75,16 @@ fn main() {
     rt.block_on(async {
         println!("Demonstrating bracket_case extension method for resource management");
 
-        // Create a stream of results
-        let stream = from_iter(vec![Ok::<String, String>("Initial value".to_string())]);
-
-        // Use bracket_case extension method to ensure resource is released
-        let result = stream
-            .bracket_case_rs2(
-                acquire_resource(),
-                |resource| use_resource(resource),
-                release_resource,
-            )
-            .collect::<Vec<_>>()
-            .await;
+        // bracket_case is a constructor: acquire, build the stream from the
+        // resource, release with the exit case. (Its old extension-method form
+        // silently discarded the stream it was called on, and is deprecated.)
+        let result = bracket_case(
+            acquire_resource(),
+            |resource| use_resource(resource),
+            release_resource,
+        )
+        .collect::<Vec<_>>()
+        .await;
 
         println!("\nResults:");
         for (i, res) in result.iter().enumerate() {

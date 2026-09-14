@@ -405,9 +405,10 @@ async fn main() {
 
     // This example needs a live broker; without one it would block forever
     // waiting on a consumer that can never connect.
-    if <KafkaConnector as StreamConnector<UserActivity>>::health_check(&connector)
+    if !<KafkaConnector as StreamConnector<UserActivity>>::health_check(&connector)
         .await
-        .is_err()
+        .map(|h| h.healthy)
+        .unwrap_or(false)
     {
         println!("No Kafka broker reachable at {kafka_brokers} — skipping.");
         println!("Start one, e.g.:");

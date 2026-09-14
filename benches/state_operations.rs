@@ -227,22 +227,13 @@ fn bench_stateful_fold(c: &mut Criterion) {
                             last_value: 0.0,
                             window_data: Vec::new(),
                         },
-                        |acc, event, state_access| {
+                        // Load/persist is the fold's job now; the closure
+                        // only transforms the accumulator.
+                        |mut state, event| {
                             Box::pin(async move {
-                                let state_bytes = state_access.get().await.unwrap_or(Vec::new());
-                                let mut state: TestState = if state_bytes.is_empty() {
-                                    acc
-                                } else {
-                                    serde_json::from_slice(&state_bytes).unwrap_or(acc)
-                                };
-
                                 state.count += 1;
                                 state.sum += event.value;
                                 state.last_value = event.value;
-
-                                let state_bytes = serde_json::to_vec(&state).unwrap();
-                                state_access.set(&state_bytes).await.unwrap();
-
                                 Ok(state)
                             })
                         },

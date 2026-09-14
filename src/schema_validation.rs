@@ -9,8 +9,6 @@ use std::sync::Arc;
 pub enum SchemaError {
     #[error("Validation failed: {0}")]
     ValidationFailed(String),
-    #[error("Missing schema: {0}")]
-    MissingSchema(String),
     #[error("Parse error: {0}")]
     ParseError(String),
 }

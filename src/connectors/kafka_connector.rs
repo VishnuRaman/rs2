@@ -1,4 +1,4 @@
-use crate::connectors::{ConnectorError, StreamConnector};
+use crate::connectors::{ConnectorError, HealthStatus, StreamConnector};
 use crate::RS2Stream;
 use async_stream::stream;
 use async_trait::async_trait;
@@ -493,21 +493,27 @@ where
         })
     }
 
-    async fn health_check(&self) -> Result<bool, Self::Error> {
+    async fn health_check(&self) -> Result<HealthStatus, Self::Error> {
         let client_config = ClientConfig::new()
             .set("bootstrap.servers", &self.bootstrap_servers)
             .clone();
 
+        // A client that cannot even be built is a configuration fault, not a
+        // health result, so it stays an `Err`.
         let consumer: StreamConsumer = client_config
             .create()
             .map_err(|e| ConnectorError::ConnectionFailed(e.to_string()))?;
 
+        let started = std::time::Instant::now();
         match consumer.fetch_metadata(Some("__consumer_offsets"), Duration::from_secs(5)) {
-            Ok(_) => Ok(true),
-            Err(e) => Err(ConnectorError::ConnectionFailed(format!(
-                "Failed to fetch metadata: {}",
-                e
-            ))),
+            Ok(_) => Ok(HealthStatus::healthy(started.elapsed())),
+            // An unreachable broker is what this method exists to report. It
+            // used to come back as `Err`, so callers could only learn that
+            // something went wrong, never that the broker was simply down.
+            Err(e) => Ok(HealthStatus::unhealthy(
+                format!("failed to fetch metadata from {}: {}", self.bootstrap_servers, e),
+                started.elapsed(),
+            )),
         }
     }
 

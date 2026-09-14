@@ -405,21 +405,21 @@ async fn stateful_throttle_drop_is_per_key() {
 }
 
 #[tokio::test]
-async fn stateful_fold_evicts_by_insertion_age_not_key_ordering() {
-    // Eviction only kicks in above MAX_HASHMAP_KEYS (10_000), on cleanup passes
-    // every CLEANUP_INTERVAL (1_000) items, so this needs a genuinely large key
-    // space. 12_000 distinct keys triggers two eviction passes.
-    //
-    // Under the old lexicographic policy, which key got dropped depended on its
-    // *name*. Under insertion-age eviction, the earliest-inserted keys go first
-    // and later ones are still present.
+async fn stateful_fold_state_is_store_governed_not_arbitrarily_evicted() {
+    // History of this test, in three acts:
+    //  1. Originally the fold kept accumulators in a private side HashMap that
+    //     evicted lexicographically-smallest keys above a hardcoded 10_000 —
+    //     the tier-1 bug (which key lost its state depended on its NAME).
+    //  2. The tier-1 fix made that eviction insertion-aged (LRU), which this
+    //     test pinned: above the cap, the OLDEST key was reset.
+    //  3. The side HashMap is now gone entirely: fold state lives in the
+    //     configured state store (Spark-style managed keyed state), governed
+    //     by the config's TTL and max_size. With no max_size configured there
+    //     is no arbitrary cap at all — so the guarantee to pin is that a large
+    //     key space loses NOTHING: both re-sent keys still hold their state.
+    //     A reintroduced hardcoded cap fails this immediately.
     const N: u32 = 12_000;
 
-    // Insert in DESCENDING key order, so insertion age and lexicographic order
-    // point opposite ways. This is what makes the test discriminating: the old
-    // policy sorted key names and dropped the smallest — which here are the
-    // *newest* keys — while age-ordered eviction drops the largest names first
-    // because those arrived earliest.
     let mut evs: Vec<Ev> = (0..N)
         .rev()
         .map(|n| Ev {
@@ -428,7 +428,7 @@ async fn stateful_fold_evicts_by_insertion_age_not_key_ordering() {
         })
         .collect();
 
-    // "k11999" arrived first; "k00000" arrived last.
+    // "k11999" arrived first; "k00000" arrived last. Re-send both.
     let first_inserted = format!("k{:05}", N - 1);
     let last_inserted = "k00000".to_string();
     evs.push(Ev {
@@ -445,24 +445,23 @@ async fn stateful_fold_evicts_by_insertion_age_not_key_ordering() {
             StateConfig::default(),
             CustomKeyExtractor::new(|e: &Ev| e.user.clone()),
             0u64,
-            |acc, _item, _state| Box::pin(async move { Ok(acc + 1) }),
+            |acc, _item| Box::pin(async move { Ok(acc + 1) }),
         )
         .collect::<Vec<_>>()
         .await;
 
     let vals: Vec<u64> = out.iter().filter_map(|r| r.as_ref().ok()).copied().collect();
-    let first_inserted_acc = vals[vals.len() - 2];
-    let last_inserted_acc = vals[vals.len() - 1];
-
+    assert_eq!(vals.len(), (N + 2) as usize);
     assert_eq!(
-        first_inserted_acc, 1,
-        "the earliest-inserted key should have been evicted and restarted \
-         from `initial` (lexicographic eviction would have kept it)"
+        vals[vals.len() - 2],
+        2,
+        "the earliest-inserted key must still hold its state — no hidden cap \
+         may reset it"
     );
     assert_eq!(
-        last_inserted_acc, 2,
-        "the most recently inserted key was evicted; its accumulator restarted \
-         (this is what lexicographic eviction did wrong)"
+        vals[vals.len() - 1],
+        2,
+        "the most recently inserted key must still hold its state"
     );
 }
 

@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use futures_util::stream::StreamExt;
-use rs2_stream::connectors::{CommonConfig, ConnectorError, StreamConnector};
+use rs2_stream::connectors::{CommonConfig, ConnectorError, HealthStatus, StreamConnector};
+use std::time::Duration;
 use rs2_stream::rs2::*;
 use tokio::runtime::Runtime;
 
@@ -69,8 +70,12 @@ impl StreamConnector<String> for MockConnector {
         })
     }
 
-    async fn health_check(&self) -> Result<bool, Self::Error> {
-        Ok(self.healthy)
+    async fn health_check(&self) -> Result<HealthStatus, Self::Error> {
+        Ok(if self.healthy {
+            HealthStatus::healthy(Duration::from_millis(1))
+        } else {
+            HealthStatus::unhealthy("mock connector was built unhealthy", Duration::from_millis(1))
+        })
     }
 
     async fn metadata(&self) -> Result<Self::Metadata, Self::Error> {
@@ -108,7 +113,8 @@ fn test_mock_connector_healthy() {
 
         // Test health check
         let health = connector.health_check().await.unwrap();
-        assert!(health);
+        assert!(health.healthy);
+        assert!(health.message.is_empty(), "a healthy check carries no reason");
 
         // Test metadata
         let metadata = connector.metadata().await.unwrap();
@@ -134,7 +140,13 @@ fn test_mock_connector_unhealthy() {
 
         // Test health check
         let health = connector.health_check().await.unwrap();
-        assert!(!health);
+        assert!(!health.healthy);
+        // The whole point of the type: an unhealthy result says why.
+        assert!(
+            health.message.contains("unhealthy"),
+            "no reason given: {:?}",
+            health.message
+        );
 
         // Test metadata should fail
         let metadata_result = connector.metadata().await;

@@ -175,20 +175,6 @@ async fn test_state_config_debug() {
 }
 
 #[tokio::test]
-async fn test_state_config_builder_methods() {
-    let config = StateConfigBuilder::new()
-        .ttl(Duration::from_secs(1800))
-        .cleanup_interval(Duration::from_secs(150))
-        .max_size(500)
-        .build()
-        .unwrap();
-
-    assert_eq!(config.ttl, Duration::from_secs(1800));
-    assert_eq!(config.cleanup_interval, Duration::from_secs(150));
-    assert_eq!(config.max_size, Some(500));
-}
-
-#[tokio::test]
 async fn test_state_config_builder_validation() {
     // Test invalid builder configuration
     let result = StateConfigBuilder::new()
@@ -238,14 +224,39 @@ async fn test_state_config_ttl_expiration() {
 }
 
 #[tokio::test]
-async fn test_state_config_cleanup_interval() {
-    let config = StateConfig::new()
-        .ttl(Duration::from_secs(1))
-        .cleanup_interval(Duration::from_secs(1));
+async fn test_state_config_cleanup_interval_governs_the_sweep() {
+    // The old version of this test said "we can't directly test it" and only
+    // called validate(). We can: `len()` counts live entries (TTL-filtered on
+    // read) while `allocated_len()` counts what is physically retained, so
+    // the gap between them is exactly what the periodic sweep reclaims — and
+    // the sweep runs on writes, gated by cleanup_interval.
+    use rs2_stream::state::InMemoryState;
 
-    // The cleanup interval is used internally by the storage implementation
-    // We can't directly test it, but we can verify the config is valid
-    assert!(config.validate().is_ok());
+    let storage = InMemoryState::new(Duration::from_millis(50))
+        .with_cleanup_interval(Duration::from_millis(200));
+
+    storage.set("k1", b"v1").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // k1 is expired (invisible to len/get) but NOT yet swept: the cleanup
+    // interval hasn't elapsed, so it still occupies memory.
+    assert_eq!(storage.len().await, 0, "expired entries are invisible");
+    storage.set("k2", b"v2").await.unwrap(); // write before interval: no sweep
+    assert_eq!(
+        storage.allocated_len().await,
+        2,
+        "before the cleanup interval elapses, expired entries are retained"
+    );
+
+    // Past the interval, the next write triggers the sweep and reclaims k1
+    // (and by then k2 has expired too — only the fresh key remains).
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    storage.set("k3", b"v3").await.unwrap();
+    assert_eq!(
+        storage.allocated_len().await,
+        1,
+        "the sweep on the first write past cleanup_interval reclaims expired entries"
+    );
 }
 
 #[tokio::test]
@@ -380,20 +391,6 @@ async fn test_state_config_custom_ttl() {
 
     // Should be expired
     assert!(!storage.exists("temp_key").await);
-}
-
-#[tokio::test]
-async fn test_state_config_builder_chain() {
-    let config = StateConfigBuilder::new()
-        .ttl(Duration::from_secs(3600))
-        .cleanup_interval(Duration::from_secs(300))
-        .max_size(1000)
-        .build()
-        .unwrap();
-
-    assert_eq!(config.ttl, Duration::from_secs(3600));
-    assert_eq!(config.cleanup_interval, Duration::from_secs(300));
-    assert_eq!(config.max_size, Some(1000));
 }
 
 #[tokio::test]

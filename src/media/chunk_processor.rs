@@ -280,7 +280,7 @@ impl ChunkProcessor {
         // Step 4: Process ready chunks
         for ready_chunk in ready_chunks {
             // Enqueue to output - avoid cloning when possible
-            if let Err(e) = self.output_queue.try_enqueue(ready_chunk).await {
+            if let Err(e) = self.output_queue.try_enqueue(ready_chunk) {
                 // Queue full, update stats
                 let mut stats = self.stats.lock().await;
                 stats.chunks_dropped += 1;
@@ -451,7 +451,7 @@ impl ChunkProcessor {
 
                 // Send flushed chunks to output
                 for chunk in flushed_chunks {
-                    if let Err(e) = self.output_queue.try_enqueue(chunk).await {
+                    if let Err(e) = self.output_queue.try_enqueue(chunk) {
                         dropped_chunks += 1;
                         log::debug!(
                             "Failed to enqueue flushed chunk from stream {}: {:?}",

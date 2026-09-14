@@ -241,7 +241,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 favorite_pages: Vec::new(),
                 event_counts: HashMap::new(),
             },
-            |mut metrics, event, _state_access| {
+            |mut metrics, event| {
                 Box::pin(async move {
                     metrics.user_id = event.user_id.clone();
                     metrics.last_seen = event.timestamp;

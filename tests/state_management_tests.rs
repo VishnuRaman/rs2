@@ -118,6 +118,11 @@ async fn test_stateful_filter() {
             value: "test4".to_string(),
             amount: 5.0,
         },
+        TestEvent {
+            id: 1,
+            value: "third_for_key1".to_string(),
+            amount: 1.0,
+        },
     ]);
 
     let config = rs2_stream::state::StateConfig::new();
@@ -160,11 +165,15 @@ async fn test_stateful_filter() {
 
     let results: Vec<TestEvent> = results.into_iter().map(|r| r.unwrap()).collect();
 
-    assert_eq!(results.len(), 4);
-    assert_eq!(results[0].id, 1);
-    assert_eq!(results[1].id, 2);
-    assert_eq!(results[2].id, 1);
-    assert_eq!(results[3].id, 3);
+    // The budget must BITE: key 1's third event (count already 2) is dropped.
+    // The old input never pushed any key past its budget, so this test also
+    // passed against a filter that filtered nothing.
+    let ids: Vec<u64> = results.iter().map(|e| e.id).collect();
+    assert_eq!(ids, vec![1, 2, 1, 3], "key 1's third event must be dropped");
+    assert!(
+        !results.iter().any(|e| e.value == "third_for_key1"),
+        "the over-budget event leaked through"
+    );
 }
 
 #[tokio::test]
@@ -198,32 +207,13 @@ async fn test_stateful_fold() {
                 total_amount: 0.0,
                 last_value: String::new(),
             },
-            |state, event, state_access| {
+            // The fold loads and persists the accumulator itself now; the
+            // closure just transforms it.
+            |mut state, event| {
                 Box::pin(async move {
-                    // Get current state
-                    let mut state = if let Some(bytes) = state_access.get().await {
-                        serde_json::from_slice(&bytes).unwrap_or(TestState {
-                            count: 0,
-                            total_amount: 0.0,
-                            last_value: String::new(),
-                        })
-                    } else {
-                        TestState {
-                            count: 0,
-                            total_amount: 0.0,
-                            last_value: String::new(),
-                        }
-                    };
-
-                    // Update state
                     state.count += 1;
                     state.total_amount += event.amount;
                     state.last_value = event.value.clone();
-
-                    // Save state
-                    let bytes = serde_json::to_vec(&state).unwrap();
-                    state_access.set(&bytes).await.unwrap();
-
                     Ok(state)
                 })
             },
@@ -293,18 +283,31 @@ async fn test_state_config_validation() {
 
 #[tokio::test]
 async fn test_state_config_builder() {
+    // The LIBRARY's builder — this test previously exercised a hand-rolled
+    // StateConfigBuilder defined at the bottom of this very file, so the real
+    // one (public API, made reachable in the tier fixes) had no coverage.
+    use rs2_stream::state::StateConfigBuilder;
+
     let config = StateConfigBuilder::new()
-        .in_memory()
-        .ttl(Duration::from_secs(2 * 60 * 60)) // 2 hours
-        .cleanup_interval(Duration::from_secs(10 * 60)) // 10 minutes
+        .storage_type(StateStorageType::InMemory)
+        .ttl(Duration::from_secs(2 * 60 * 60))
+        .cleanup_interval(Duration::from_secs(10 * 60))
         .max_size(1000)
         .build()
         .unwrap();
 
     assert!(matches!(config.storage_type, StateStorageType::InMemory));
-    assert_eq!(config.ttl, Duration::from_secs(2 * 60 * 60)); // 2 hours
-    assert_eq!(config.cleanup_interval, Duration::from_secs(10 * 60)); // 10 minutes
+    assert_eq!(config.ttl, Duration::from_secs(2 * 60 * 60));
+    assert_eq!(config.cleanup_interval, Duration::from_secs(10 * 60));
     assert_eq!(config.max_size, Some(1000));
+
+    // build() must validate: a cleanup interval longer than the TTL is the
+    // same nonsense `validate()` rejects, and must not sneak through build.
+    let invalid = StateConfigBuilder::new()
+        .ttl(Duration::from_secs(60))
+        .cleanup_interval(Duration::from_secs(3600))
+        .build();
+    assert!(invalid.is_err(), "build() must reject cleanup_interval > ttl");
 }
 
 #[tokio::test]
@@ -506,42 +509,4 @@ async fn test_state_error_handling() {
     // Test get with non-existent key
     let result = storage.get("non_existent").await;
     assert!(result.is_none());
-}
-
-// Builder pattern for StateConfig
-struct StateConfigBuilder {
-    config: rs2_stream::state::StateConfig,
-}
-
-impl StateConfigBuilder {
-    fn new() -> Self {
-        Self {
-            config: rs2_stream::state::StateConfig::default(),
-        }
-    }
-
-    fn in_memory(mut self) -> Self {
-        self.config.storage_type = StateStorageType::InMemory;
-        self
-    }
-
-    fn ttl(mut self, ttl: Duration) -> Self {
-        self.config.ttl = ttl;
-        self
-    }
-
-    fn cleanup_interval(mut self, interval: Duration) -> Self {
-        self.config.cleanup_interval = interval;
-        self
-    }
-
-    fn max_size(mut self, max_size: usize) -> Self {
-        self.config.max_size = Some(max_size);
-        self
-    }
-
-    fn build(self) -> Result<rs2_stream::state::StateConfig, String> {
-        self.config.validate().map_err(|e| e.to_string())?;
-        Ok(self.config)
-    }
 }

@@ -7,7 +7,10 @@ use tokio::runtime::Runtime;
 fn main() {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
-        println!("Demonstrating rate_limit_backpressure extension method");
+        println!("Demonstrating rate_limit_backpressure: at most N items per window");
+        // Real rate limiting: bursts of up to `items` per `per` window,
+        // blocking (never dropping). It used to take (stream, capacity) and
+        // did no rate limiting at all.
 
         // Create a stream of results that produces elements faster than they can be consumed
         let fast_stream = stream! {
@@ -19,10 +22,9 @@ fn main() {
         }
         .boxed();
 
-        println!("Stream created. Applying rate_limit_backpressure with capacity 5...");
+        println!("Stream created. Limiting to 5 items per 100ms...");
 
-        // Apply rate_limit_backpressure with a capacity of 5
-        let controlled_stream = fast_stream.rate_limit_backpressure_rs2(5);
+        let controlled_stream = rate_limit_backpressure(fast_stream, 5, Duration::from_millis(100));
 
         // Process elements with a delay to simulate slow consumption
         println!("Processing elements with a delay to simulate slow consumption...");

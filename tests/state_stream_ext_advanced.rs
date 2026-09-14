@@ -25,6 +25,29 @@ impl KeyExtractor<TestData> for fn(&TestData) -> String {
     }
 }
 
+/// Feed items through a channel with per-item arrival times — unlike a custom
+/// poll_next that returns Pending after cloning (which the old DelayedStream
+/// here did, silently dropping an item per sleep).
+fn timed_stream(
+    items: Vec<(u64, TestData)>,
+) -> tokio_stream::wrappers::UnboundedReceiverStream<TestData> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let start = tokio::time::Instant::now();
+        for (at_ms, item) in items {
+            tokio::time::sleep_until(start + Duration::from_millis(at_ms)).await;
+            if tx.send(item).is_err() {
+                break;
+            }
+        }
+    });
+    tokio_stream::wrappers::UnboundedReceiverStream::new(rx)
+}
+
+fn td(id: u32, value: &str, count: u64) -> TestData {
+    TestData { id, value: value.to_string(), count, is_new_session: None }
+}
+
 #[tokio::test]
 async fn test_stateful_reduce() {
     let config = StateConfig::new();
@@ -68,7 +91,7 @@ async fn test_stateful_reduce() {
         config,
         key_extractor,
         0u64, // initial value
-        |acc, item, state_access| Box::pin(async move { Ok(acc + item.count) }),
+        |acc, item| Box::pin(async move { Ok(acc + item.count) }),
     );
 
     let results: Vec<_> = result_stream
@@ -316,438 +339,164 @@ async fn test_stateful_deduplicate() {
 
 #[tokio::test]
 async fn test_stateful_throttle() {
+    // Fixed-window shedding: with limit 1 per 300ms, the first item per key is
+    // admitted, later ones inside the window are dropped, and an item arriving
+    // after the window rolls over is admitted again. The old version drove
+    // this through a custom poll_next that cloned an item, returned Pending,
+    // and re-polled at the NEXT index — silently dropping an item per sleep —
+    // so its assertions passed against an input that never matched its
+    // comments. Window rollover was untested entirely.
     let config = StateConfig::new();
     let key_extractor: fn(&TestData) -> String = |data| data.id.to_string();
 
-    // Create a stream that emits items with delays to simulate real time
-    let data = vec![
-        TestData {
-            id: 1,
-            value: "first".to_string(),
-            count: 10,
-            is_new_session: None,
-        },
-        TestData {
-            id: 1,
-            value: "second".to_string(),
-            count: 20,
-            is_new_session: None,
-        },
-        TestData {
-            id: 1,
-            value: "third".to_string(),
-            count: 30,
-            is_new_session: None,
-        },
-        TestData {
-            id: 2,
-            value: "other".to_string(),
-            count: 40,
-            is_new_session: None,
-        },
-    ];
+    let stream = timed_stream(vec![
+        (0, td(1, "first", 10)),
+        (0, td(2, "other", 40)),
+        (50, td(1, "second", 20)),  // inside key 1's 300ms window: dropped
+        (450, td(1, "third", 30)),  // window rolled over: admitted
+    ]);
 
-    // Create a custom stream with delays
-    struct DelayedStream {
-        data: Vec<TestData>,
-        index: usize,
-    }
-
-    impl futures::stream::Stream for DelayedStream {
-        type Item = TestData;
-
-        fn poll_next(
-            mut self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Option<Self::Item>> {
-            if self.index < self.data.len() {
-                let item = self.data[self.index].clone();
-                println!(
-                    "[DEBUG] Yielding item {} at index {}",
-                    item.value, self.index
-                );
-                self.index += 1;
-                // Add a 50ms delay after the first item, 200ms after the second
-                if item.id == 1 {
-                    let delay = match self.index {
-                        2 => 50,  // after first item
-                        3 => 200, // after second item
-                        _ => 0,
-                    };
-                    if delay > 0 {
-                        let waker = cx.waker().clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(tokio::time::Duration::from_millis(delay)).await;
-                            waker.wake();
-                        });
-                        return std::task::Poll::Pending;
-                    }
-                }
-                std::task::Poll::Ready(Some(item))
-            } else {
-                std::task::Poll::Ready(None)
-            }
-        }
-    }
-
-    let stream = DelayedStream { data, index: 0 };
-
-    let result_stream = stream.stateful_throttle_drop_rs2(
-        config,
-        key_extractor,
-        1,                                     // Rate limit: 1 item per 100ms window
-        std::time::Duration::from_millis(100), // 100ms window (shorter for testing)
-        |item| {
-            println!(
-                "[DEBUG] Throttle closure: processing item {} (id={}) at {:?}",
-                item.value,
-                item.id,
-                Instant::now()
-            );
-            item
-        }, // Identity function with debug
-    );
-
-    let results: Vec<_> = result_stream
-        .inspect(|r| {
-            if let Ok(item) = r {
-                println!("[DEBUG] Emitted by throttle: {}", item.value);
-            }
-        })
+    let results: Vec<TestData> = stream
+        .stateful_throttle_drop_rs2(
+            config,
+            key_extractor,
+            1,
+            Duration::from_millis(300),
+            |item| item,
+        )
         .collect::<Vec<_>>()
         .await
         .into_iter()
         .map(|r| r.unwrap())
         .collect();
 
-    // Should only allow 1 item per key within the 100ms window
-    assert_eq!(results.len(), 2); // 1 for id=1 + 1 for id=2 (first item in each window)
-    assert_eq!(results[0].value, "first");
-    assert_eq!(results[1].value, "other");
-    // "second" and "third" should be throttled out due to rate limiting
+    let values: Vec<&str> = results.iter().map(|d| d.value.as_str()).collect();
+    assert_eq!(
+        values,
+        vec!["first", "other", "third"],
+        "per-key: admit, drop within window, admit after rollover"
+    );
 }
 
 #[tokio::test]
 async fn test_stateful_session() {
+    // The session contract: the FIRST event for a key opens a session (true),
+    // events within the timeout continue it (false). The old assertions were
+    // `is_new_session.is_some()` — "session logic may vary" — which pinned
+    // nothing, on the very combinator whose first-event bug was a tier-1 fix.
     let config = StateConfig::new();
     let key_extractor: fn(&TestData) -> String = |data| data.id.to_string();
 
     let data = vec![
-        TestData {
-            id: 1,
-            value: "session_start".to_string(),
-            count: 10,
-            is_new_session: None,
-        },
-        TestData {
-            id: 1,
-            value: "session_continue".to_string(),
-            count: 20,
-            is_new_session: None,
-        },
-        TestData {
-            id: 2,
-            value: "new_session".to_string(),
-            count: 30,
-            is_new_session: None,
-        },
+        td(1, "session_start", 10),
+        td(1, "session_continue", 20),
+        td(2, "new_session", 30),
+        td(1, "still_continue", 40),
     ];
 
-    let stream = futures::stream::iter(data);
-    let result_stream = stream.stateful_session_rs2(
-        config,
-        key_extractor,
-        std::time::Duration::from_millis(100), // 100ms session timeout (shorter for testing)
-        |mut item, is_new_session| {
-            item.is_new_session = Some(is_new_session);
-            item
-        },
-    );
-
-    let results: Vec<_> = result_stream
+    let results: Vec<TestData> = futures::stream::iter(data)
+        .stateful_session_rs2(
+            config,
+            key_extractor,
+            Duration::from_secs(10),
+            |mut item, is_new_session| {
+                item.is_new_session = Some(is_new_session);
+                item
+            },
+        )
         .collect::<Vec<_>>()
         .await
         .into_iter()
         .map(|r| r.unwrap())
         .collect();
 
-    assert_eq!(results.len(), 3);
-    // Session logic may vary - just check that both items have session info
-    assert!(results[0].is_new_session.is_some());
-    assert!(results[1].is_new_session.is_some());
-    assert!(results[2].is_new_session.is_some());
+    let flags: Vec<(u32, bool)> = results
+        .iter()
+        .map(|d| (d.id, d.is_new_session.unwrap()))
+        .collect();
+    assert_eq!(
+        flags,
+        vec![(1, true), (1, false), (2, true), (1, false)],
+        "first event per key opens the session; the rest continue it"
+    );
 }
 
 #[tokio::test]
 async fn test_stateful_pattern() {
+    // Pattern semantics: items buffer per key; when the buffer reaches
+    // `pattern_size` exactly that many are drained and handed to `f` in
+    // arrival order, and other keys' items never leak into the window. The
+    // old version asserted `!results.is_empty()` plus a contains-soup that
+    // any output satisfied.
     let config = StateConfig::new();
     let key_extractor: fn(&TestData) -> String = |data| data.id.to_string();
 
     let data = vec![
-        TestData {
-            id: 1,
-            value: "login".to_string(),
-            count: 1,
-            is_new_session: None,
-        },
-        TestData {
-            id: 1,
-            value: "browse".to_string(),
-            count: 2,
-            is_new_session: None,
-        },
-        TestData {
-            id: 1,
-            value: "purchase".to_string(),
-            count: 3,
-            is_new_session: None,
-        }, // This should trigger the pattern
-        TestData {
-            id: 1,
-            value: "logout".to_string(),
-            count: 4,
-            is_new_session: None,
-        },
-        TestData {
-            id: 2,
-            value: "normal".to_string(),
-            count: 10,
-            is_new_session: None,
-        }, // Different key, shouldn't affect pattern
+        td(1, "login", 1),
+        td(2, "noise", 99), // different key: must not join key 1's window
+        td(1, "browse", 2),
+        td(1, "purchase", 3), // completes key 1's window of 3
+        td(1, "logout", 4),   // starts the next window; never completed
     ];
 
-    let stream = futures::stream::iter(data);
-    let result_stream = stream.stateful_pattern_rs2(
-        config,
-        key_extractor,
-        4,
-        |items: Vec<TestData>, state_access: StateAccess| {
-            let fut = async move {
-                let state_bytes = state_access.get().await.unwrap_or(Vec::new());
-                let mut state: TestState = if state_bytes.is_empty() {
-                    TestState {
-                        total_count: 0,
-                        last_value: String::new(),
-                    }
-                } else {
-                    serde_json::from_slice(&state_bytes).unwrap()
-                };
-
-                for item in &items {
-                    state.total_count += item.count;
-                    state.last_value = item.value.clone();
-                }
-
-                let state_bytes = serde_json::to_vec(&state).unwrap();
-                state_access.set(&state_bytes).await.unwrap();
-
-                // Detect login -> purchase pattern
-                let has_purchase = items.iter().any(|item| item.value == "purchase");
-                if has_purchase && state.total_count >= 6 {
-                    Ok(Some(format!(
-                        "PATTERN_DETECTED: purchase found in window (total: {})",
-                        state.total_count
-                    )))
-                } else {
-                    Ok(Some(format!(
-                        "{} (total: {})",
-                        state.last_value, state.total_count
-                    )))
-                }
-            };
-            Box::pin(fut)
-        },
-    );
-
-    let results: Vec<_> = result_stream
+    let results: Vec<String> = futures::stream::iter(data)
+        .stateful_pattern_rs2(
+            config,
+            key_extractor,
+            3,
+            |items: Vec<TestData>, _state: StateAccess| {
+                Box::pin(async move {
+                    let seq: Vec<&str> = items.iter().map(|i| i.value.as_str()).collect();
+                    Ok(Some(seq.join(">")))
+                })
+            },
+        )
         .collect::<Vec<_>>()
         .await
         .into_iter()
         .map(|r| r.unwrap())
         .collect();
 
-    // Pattern detection should emit results for each pattern match
-    // The pattern is: login -> browse -> purchase -> logout
-    assert!(
-        !results.is_empty(),
-        "Pattern detection should emit at least one result"
+    assert_eq!(
+        results,
+        vec!["login>browse>purchase"],
+        "exactly one full window for key 1, in arrival order, no cross-key leaks"
     );
-
-    // Verify that we get pattern results with the expected format.
-    // Items are now plain `String`: `f` returning `None` means "no pattern
-    // here", which is not an item, so `Ok(None)` was never yielded anyway.
-    for pattern_result in &results {
-        {
-            assert!(
-                pattern_result.contains("total:"),
-                "Pattern result should contain total count"
-            );
-            // Check for specific pattern values
-            assert!(
-                pattern_result.contains("login")
-                    || pattern_result.contains("browse")
-                    || pattern_result.contains("purchase")
-                    || pattern_result.contains("logout")
-                    || pattern_result.contains("normal")
-                    || pattern_result.contains("PATTERN_DETECTED"),
-                "Pattern result should contain expected values"
-            );
-        }
-    }
-
-    // Every yielded item is a detected pattern.
-    assert!(
-        !results.is_empty(),
-        "Should have at least one detected pattern"
-    );
-
-    // Check for pattern detection - should detect the purchase pattern
-    let pattern_detected = results.iter().any(|s| s.contains("PATTERN_DETECTED"));
-    assert!(pattern_detected, "Should detect the purchase pattern");
-}
-
-fn tuple_key_extractor(item: &(Instant, TestData)) -> String {
-    item.1.id.to_string()
 }
 
 #[tokio::test]
-async fn test_stateful_throttle_real_time() {
-    use futures::stream::Stream;
-    use std::collections::HashMap;
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
-    use std::time::Duration;
-    use tokio::time::Instant as TokioInstant;
-
+async fn test_stateful_throttle_shed_everything_but_the_first() {
+    // An instant burst: every item lands in each key's first window, so with
+    // limit 1 exactly the first item per key survives. (The old version's
+    // "DelayedStream" had no delays despite its name, then ran interval
+    // checks over at-most-one timestamp per key — vacuously true.)
     let config = StateConfig::new();
     let key_extractor = CustomKeyExtractor::new(|item: &TestData| item.id.to_string());
-    let throttle_interval_ms = 100u64;
-    let max_per_interval = 1u32;
 
     let data = vec![
-        TestData {
-            id: 1,
-            value: "a".to_string(),
-            count: 1,
-            is_new_session: None,
-        },
-        TestData {
-            id: 1,
-            value: "b".to_string(),
-            count: 2,
-            is_new_session: None,
-        },
-        TestData {
-            id: 1,
-            value: "c".to_string(),
-            count: 3,
-            is_new_session: None,
-        },
-        TestData {
-            id: 2,
-            value: "x".to_string(),
-            count: 4,
-            is_new_session: None,
-        },
-        TestData {
-            id: 2,
-            value: "y".to_string(),
-            count: 5,
-            is_new_session: None,
-        },
+        td(1, "a", 1),
+        td(1, "b", 2),
+        td(1, "c", 3),
+        td(2, "x", 4),
+        td(2, "y", 5),
     ];
 
-    // Create a stream that emits items with real delays during processing
-    struct DelayedStream {
-        data: Vec<TestData>,
-        index: usize,
-    }
+    let results: Vec<TestData> = futures::stream::iter(data)
+        .stateful_throttle_drop_rs2(
+            config,
+            key_extractor,
+            1,
+            Duration::from_millis(100),
+            |item| item,
+        )
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect();
 
-    impl Stream for DelayedStream {
-        type Item = TestData;
-
-        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            if self.index < self.data.len() {
-                let item = self.data[self.index].clone();
-                self.index += 1;
-                Poll::Ready(Some(item))
-            } else {
-                Poll::Ready(None)
-            }
-        }
-    }
-
-    let delayed_stream = DelayedStream {
-        data: data.clone(),
-        index: 0,
-    };
-
-    let result_stream = delayed_stream.stateful_throttle_drop_rs2(
-        config,
-        key_extractor,
-        max_per_interval,
-        Duration::from_millis(throttle_interval_ms),
-        |item| item,
-    );
-
-    // Collect results with timestamps
-    let mut results: Vec<(u32, TokioInstant, String)> = Vec::new();
-    tokio::pin!(result_stream);
-    while let Some(item) = result_stream.next().await {
-        let item = item.unwrap();
-        results.push((item.id, TokioInstant::now(), item.value.clone()));
-    }
-
-    // Validate that we got results
-    assert!(!results.is_empty(), "Should have at least some results");
-    assert!(
-        results.len() <= data.len(),
-        "Throttling should reduce the number of emitted items"
-    );
-
-    // Group by key and validate throttling
-    let mut per_key: HashMap<u32, Vec<TokioInstant>> = HashMap::new();
-    for (id, ts, _val) in &results {
-        per_key.entry(*id).or_default().push(*ts);
-    }
-
-    // Check that each key has proper throttling intervals
-    for (id, times) in &per_key {
-        if times.len() > 1 {
-            for pair in times.windows(2) {
-                let diff = pair[1].duration_since(pair[0]);
-                assert!(
-                    diff >= Duration::from_millis(throttle_interval_ms),
-                    "Key {}: Throttle interval violated: {:?} < {}ms",
-                    id,
-                    diff,
-                    throttle_interval_ms
-                );
-            }
-        }
-    }
-
-    // Verify we have results from both keys
-    assert!(per_key.contains_key(&1), "Should have results for key 1");
-    assert!(per_key.contains_key(&2), "Should have results for key 2");
-
-    // This previously asserted that the run took at least two throttle
-    // intervals, which only held because the throttle slept inline. That
-    // delaying variant was removed: it stalled the whole stream, not just the
-    // throttled key. Under shedding semantics the guarantee is about *counts*,
-    // not elapsed time — the source emits everything inside a single window, so
-    // each key may admit at most `max_per_interval` items and the rest are
-    // dropped.
-    for (id, times) in &per_key {
-        assert!(
-            times.len() <= max_per_interval as usize,
-            "Key {}: admitted {} items in one {}ms window, limit is {}",
-            id,
-            times.len(),
-            throttle_interval_ms,
-            max_per_interval
-        );
-    }
+    let values: Vec<&str> = results.iter().map(|d| d.value.as_str()).collect();
+    assert_eq!(values, vec!["a", "x"], "exactly the first item per key");
 }
 
 #[tokio::test]
@@ -840,7 +589,7 @@ async fn test_stateful_operations_with_concurrent_keys() {
         config,
         key_extractor,
         0u64, // init value
-        |acc, item, state_access| Box::pin(async move { Ok(acc + item.count) }),
+        |acc, item| Box::pin(async move { Ok(acc + item.count) }),
     );
 
     let results: Vec<_> = result_stream
@@ -852,13 +601,9 @@ async fn test_stateful_operations_with_concurrent_keys() {
 
     // The stateful_reduce_rs2 yields accumulated values for each item processed
     // With 5 input items, we expect 5 results showing the accumulation
-    assert_eq!(results.len(), 5);
-    // The exact values depend on the accumulation logic, but we can check they're reasonable
-    assert!(results[0] >= 10); // First item should have at least its own count
-    assert!(results[1] >= 20); // Second item should have at least its own count
-    assert!(results[2] >= 40); // Third item should have accumulated value
-    assert!(results[3] >= 60); // Fourth item should have accumulated value
-    assert!(results[4] >= 50); // Fifth item should have at least its own count
+    // Exact per-key accumulation — nothing about these values "depends":
+    // key1: 10, then 10+30=40; key2: 20, then 20+40=60; key3: 50.
+    assert_eq!(results, vec![10, 20, 40, 60, 50]);
 }
 
 #[tokio::test]
@@ -938,520 +683,216 @@ async fn test_stateful_window_with_overlapping_windows() {
         .map(|r| r.unwrap())
         .collect();
 
-    // With window_size=3, we should get windows of 3 items each
-    // Window 1: [a, b, c] -> sum = 6
-    // Window 2: [d, e] -> partial window, may or may not be emitted depending on implementation
-    assert!(
-        !results.is_empty(),
-        "Should have at least one window result"
-    );
-
-    // Verify that we get window results with the expected format
-    for result in &results {
-        assert!(
-            result.contains("window_sum:"),
-            "Result should contain window_sum"
-        );
-        assert!(result.contains("total:"), "Result should contain total");
-    }
-
-    // Check that the first window has the expected sum
-    if !results.is_empty() {
-        assert!(
-            results[0].contains("window_sum: 6") || results[0].contains("window_sum: 15"),
-            "First window should sum to either 6 (3 items) or 15 (all items)"
-        );
-    }
+    // Deterministic: tumbling window of 3 over 5 same-key items emits exactly
+    // one full window [a,b,c]; the trailing [d,e] partial is dropped by
+    // default. (The old assertion allowed "6 or 15" — hedging over behaviour
+    // that does not vary.)
+    assert_eq!(results, vec!["window_sum: 6, total: 6".to_string()]);
 }
 
 #[tokio::test]
 async fn test_stateful_session_with_timeout() {
-    use std::time::Duration;
-
+    // The timeout half of the session contract: a gap LONGER than the timeout
+    // opens a new session; a gap within it does not. The old version streamed
+    // two instant events and asserted `is_some()` — the timeout never elapsed
+    // and nothing about it was checked.
     let config = StateConfig::new();
     let key_extractor: fn(&TestData) -> String = |data| data.id.to_string();
-    let session_timeout = Duration::from_millis(100);
 
-    let data = vec![
-        TestData {
-            id: 1,
-            value: "session1_a".to_string(),
-            count: 10,
-            is_new_session: None,
-        },
-        TestData {
-            id: 1,
-            value: "session1_b".to_string(),
-            count: 20,
-            is_new_session: None,
-        },
-    ];
+    let stream = timed_stream(vec![
+        (0, td(1, "opens", 10)),
+        (50, td(1, "continues", 20)),   // 50ms gap < 200ms timeout
+        (450, td(1, "reopens", 30)),    // 400ms gap > 200ms timeout
+    ]);
 
-    let stream = futures::stream::iter(data);
-    let result_stream = stream.stateful_session_rs2(
-        config,
-        key_extractor,
-        session_timeout,
-        |mut item, is_new_session| {
-            item.is_new_session = Some(is_new_session);
-            item
-        },
-    );
-
-    let results: Vec<_> = result_stream
+    let results: Vec<TestData> = stream
+        .stateful_session_rs2(
+            config,
+            key_extractor,
+            Duration::from_millis(200),
+            |mut item, is_new_session| {
+                item.is_new_session = Some(is_new_session);
+                item
+            },
+        )
         .collect::<Vec<_>>()
         .await
         .into_iter()
         .map(|r| r.unwrap())
         .collect();
 
-    assert_eq!(results.len(), 2);
-    // Session logic may vary - just check that both items have session info
-    assert!(results[0].is_new_session.is_some());
-    assert!(results[1].is_new_session.is_some());
+    let flags: Vec<bool> = results.iter().map(|d| d.is_new_session.unwrap()).collect();
+    assert_eq!(
+        flags,
+        vec![true, false, true],
+        "a gap past the timeout must open a new session"
+    );
 }
 
 #[tokio::test]
-async fn test_stateful_pattern_with_complex_sequence() {
+async fn test_stateful_pattern_none_means_no_emission() {
+    // `f` returning Ok(None) means "no pattern here": the window is consumed
+    // but nothing is emitted. This was the one pattern path with no coverage —
+    // and the old test occupying this slot was a 120-line duplicate of the
+    // basic one, hedged down to `!results.is_empty()`.
     let config = StateConfig::new();
     let key_extractor: fn(&TestData) -> String = |data| data.id.to_string();
 
+    // Two full windows of 2 for key 1: [login,browse] has no purchase -> None;
+    // [purchase,logout] has one -> Some. Exactly one emission.
     let data = vec![
-        TestData {
-            id: 1,
-            value: "login".to_string(),
-            count: 1,
-            is_new_session: None,
-        },
-        TestData {
-            id: 1,
-            value: "browse".to_string(),
-            count: 2,
-            is_new_session: None,
-        },
-        TestData {
-            id: 1,
-            value: "purchase".to_string(),
-            count: 3,
-            is_new_session: None,
-        },
-        TestData {
-            id: 1,
-            value: "logout".to_string(),
-            count: 4,
-            is_new_session: None,
-        },
+        td(1, "login", 1),
+        td(1, "browse", 2),
+        td(1, "purchase", 3),
+        td(1, "logout", 4),
     ];
 
-    let stream = futures::stream::iter(data);
-    let result_stream = stream.stateful_pattern_rs2(
-        config,
-        key_extractor,
-        4,
-        |items: Vec<TestData>, state_access: StateAccess| {
-            let fut = async move {
-                let state_bytes = state_access.get().await.unwrap_or(Vec::new());
-                let mut state: TestState = if state_bytes.is_empty() {
-                    TestState {
-                        total_count: 0,
-                        last_value: String::new(),
+    let results: Vec<String> = futures::stream::iter(data)
+        .stateful_pattern_rs2(
+            config,
+            key_extractor,
+            2,
+            |items: Vec<TestData>, _state: StateAccess| {
+                Box::pin(async move {
+                    if items.iter().any(|i| i.value == "purchase") {
+                        let seq: Vec<&str> = items.iter().map(|i| i.value.as_str()).collect();
+                        Ok(Some(format!("MATCH:{}", seq.join(">"))))
+                    } else {
+                        Ok(None)
                     }
-                } else {
-                    serde_json::from_slice(&state_bytes).unwrap()
-                };
-
-                for item in &items {
-                    state.total_count += item.count;
-                    state.last_value = item.value.clone();
-                }
-
-                let state_bytes = serde_json::to_vec(&state).unwrap();
-                state_access.set(&state_bytes).await.unwrap();
-
-                // Detect login -> purchase pattern
-                let has_purchase = items.iter().any(|item| item.value == "purchase");
-                if has_purchase && state.total_count >= 6 {
-                    Ok(Some(format!(
-                        "PATTERN_DETECTED: purchase found in window (total: {})",
-                        state.total_count
-                    )))
-                } else {
-                    Ok(Some(format!(
-                        "{} (total: {})",
-                        state.last_value, state.total_count
-                    )))
-                }
-            };
-            Box::pin(fut)
-        },
-    );
-
-    let results: Vec<_> = result_stream
+                })
+            },
+        )
         .collect::<Vec<_>>()
         .await
         .into_iter()
         .map(|r| r.unwrap())
         .collect();
 
-    // Pattern detection should emit results for each pattern match
-    // The pattern is: login -> browse -> purchase -> logout
-    assert!(
-        !results.is_empty(),
-        "Pattern detection should emit at least one result"
-    );
-
-    // Verify that we get pattern results with the expected format.
-    // Items are now plain `String`: `f` returning `None` means "no pattern
-    // here", which is not an item, so `Ok(None)` was never yielded anyway.
-    for pattern_result in &results {
-        {
-            assert!(
-                pattern_result.contains("total:"),
-                "Pattern result should contain total count"
-            );
-            // Check for specific pattern values
-            assert!(
-                pattern_result.contains("login")
-                    || pattern_result.contains("browse")
-                    || pattern_result.contains("purchase")
-                    || pattern_result.contains("logout")
-                    || pattern_result.contains("PATTERN_DETECTED"),
-                "Pattern result should contain expected values"
-            );
-        }
-    }
-
-    // Every yielded item is a detected pattern.
-    assert!(
-        !results.is_empty(),
-        "Should have at least one detected pattern"
+    assert_eq!(
+        results,
+        vec!["MATCH:purchase>logout"],
+        "the non-matching window must be consumed silently, not emitted"
     );
 }
 
 #[tokio::test]
 async fn test_stateful_join_with_multiple_matches() {
+    // Two lefts and three rights on one key: every right pairs with every
+    // buffered left, so with the lefts fully buffered first the output is
+    // exactly six pairs in a deterministic order. The old version interleaved
+    // with yield_now and hedged ("at least 2", "at least one of").
     let config = StateConfig::new();
     let key_extractor: fn(&TestData) -> String = |data| data.id.to_string();
 
-    let data1 = vec![
-        TestData {
-            id: 1,
-            value: "left1".to_string(),
-            count: 10,
-            is_new_session: None,
-        },
-        TestData {
-            id: 1,
-            value: "left2".to_string(),
-            count: 20,
-            is_new_session: None,
-        },
-    ];
-
-    let data2 = vec![
-        TestData {
-            id: 1,
-            value: "right1".to_string(),
-            count: 100,
-            is_new_session: None,
-        },
-        TestData {
-            id: 1,
-            value: "right2".to_string(),
-            count: 200,
-            is_new_session: None,
-        },
-        TestData {
-            id: 1,
-            value: "right3".to_string(),
-            count: 300,
-            is_new_session: None,
-        },
-    ];
-
-    // Create interleaved streams to ensure deterministic behavior
-    let (stream1_tx, stream1_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (stream2_tx, stream2_rx) = tokio::sync::mpsc::unbounded_channel();
-
-    // Spawn a task to send items in an interleaved manner
+    let lefts = vec![td(1, "left1", 10), td(1, "left2", 20)];
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let max_len = data1.len().max(data2.len());
-        for i in 0..max_len {
-            if i < data1.len() {
-                stream1_tx.send(data1[i].clone()).unwrap();
-            }
-            if i < data2.len() {
-                stream2_tx.send(data2[i].clone()).unwrap();
-            }
-            // Small yield to allow polling
-            tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        for r in [td(1, "right1", 100), td(1, "right2", 200), td(1, "right3", 300)] {
+            tx.send(r).unwrap();
         }
     });
+    let rights = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
 
-    let stream1 = tokio_stream::wrappers::UnboundedReceiverStream::new(stream1_rx);
-    let stream2 = tokio_stream::wrappers::UnboundedReceiverStream::new(stream2_rx);
-
-    let result_stream = stream1.stateful_join_rs2(
-        Box::pin(stream2),
-        config,
-        key_extractor,
-        key_extractor,
-        std::time::Duration::from_secs(10), // Longer window for deterministic results
-        |left: TestData, right: TestData, state_access: StateAccess| {
-            let fut = async move {
-                let state_bytes = state_access.get().await.unwrap_or(Vec::new());
-                let mut state: TestState = if state_bytes.is_empty() {
-                    TestState {
-                        total_count: 0,
-                        last_value: String::new(),
-                    }
-                } else {
-                    serde_json::from_slice(&state_bytes).unwrap()
-                };
-
-                state.total_count += left.count + right.count;
-                state.last_value = format!("{} + {}", left.value, right.value);
-
-                let state_bytes = serde_json::to_vec(&state).unwrap();
-                state_access.set(&state_bytes).await.unwrap();
-
-                Ok(format!(
-                    "{} + {} = {}",
-                    left.value, right.value, state.total_count
-                ))
-            };
-            Box::pin(fut)
-        },
-    );
-
-    let results: Vec<_> = result_stream
+    let results: Vec<String> = futures::stream::iter(lefts)
+        .stateful_join_rs2(
+            Box::pin(rights),
+            config,
+            key_extractor,
+            key_extractor,
+            Duration::from_secs(10),
+            |left: TestData, right: TestData, _state: StateAccess| {
+                Box::pin(async move { Ok(format!("{}+{}", left.value, right.value)) })
+            },
+        )
         .collect::<Vec<_>>()
         .await
         .into_iter()
         .map(|r| r.unwrap())
         .collect();
 
-    println!("[JOIN_MULTIPLE_DEBUG] Results: {:?}", results);
-
-    // With interleaved streams and longer window, we should get consistent results
-    // We expect at least 2 joins (left1 + right1, left2 + right1) and potentially more
-    assert!(!results.is_empty(), "Expected at least one join result");
-    assert!(
-        results.len() >= 2,
-        "Expected at least 2 join results, got {}",
-        results.len()
+    assert_eq!(
+        results,
+        vec![
+            "left1+right1", "left2+right1",
+            "left1+right2", "left2+right2",
+            "left1+right3", "left2+right3",
+        ],
+        "each arriving right joins every buffered left, in buffer order"
     );
-
-    // Check that we get the expected join results
-    let mut found_left1_right1 = false;
-    let mut found_left2_right1 = false;
-
-    for result in &results {
-        if result.contains("left1 + right1") {
-            found_left1_right1 = true;
-        }
-        if result.contains("left2 + right1") {
-            found_left2_right1 = true;
-        }
-    }
-
-    // We should have at least these two specific joins
-    assert!(found_left1_right1, "Expected 'left1 + right1' join result");
-    assert!(found_left2_right1, "Expected 'left2 + right1' join result");
-
-    // All results should contain both left and right items
-    for result in &results {
-        assert!(
-            result.contains("left") && result.contains("right"),
-            "All join results should contain both left and right items: {}",
-            result
-        );
-    }
 }
 
 #[tokio::test]
 async fn test_stateful_throttle_with_multiple_keys() {
-    use std::collections::HashMap;
-    use std::time::Duration;
-    use tokio::time::Instant as TokioInstant;
-
+    // Instant burst across two interleaved keys: each key's budget is
+    // independent, so exactly the first item per key survives. (The old
+    // version ran interval checks over at-most-one timestamp per key —
+    // vacuously true — and asserted only "results <= input".)
     let config = StateConfig::new();
     let key_extractor = CustomKeyExtractor::new(|item: &TestData| item.id.to_string());
-    let throttle_interval_ms = 150u64;
-    let max_per_interval = 1u32;
 
     let data = vec![
-        TestData {
-            id: 1,
-            value: "key1_a".to_string(),
-            count: 1,
-            is_new_session: None,
-        },
-        TestData {
-            id: 2,
-            value: "key2_a".to_string(),
-            count: 2,
-            is_new_session: None,
-        },
-        TestData {
-            id: 1,
-            value: "key1_b".to_string(),
-            count: 3,
-            is_new_session: None,
-        },
-        TestData {
-            id: 2,
-            value: "key2_b".to_string(),
-            count: 4,
-            is_new_session: None,
-        },
-        TestData {
-            id: 1,
-            value: "key1_c".to_string(),
-            count: 5,
-            is_new_session: None,
-        },
-        TestData {
-            id: 2,
-            value: "key2_c".to_string(),
-            count: 6,
-            is_new_session: None,
-        },
+        td(1, "key1_a", 1),
+        td(2, "key2_a", 2),
+        td(1, "key1_b", 3),
+        td(2, "key2_b", 4),
+        td(1, "key1_c", 5),
+        td(2, "key2_c", 6),
     ];
 
-    // Emit all items as fast as possible
-    let stream = futures::stream::iter(data.clone().into_iter().map(|mut item| {
-        item.value = format!("{}-{}", item.value, "test");
-        item
-    }));
-
-    let result_stream = stream.stateful_throttle_drop_rs2(
-        config,
-        key_extractor,
-        max_per_interval,
-        Duration::from_millis(throttle_interval_ms),
-        |item| {
-            println!(
-                "[DEBUG] Throttle closure: processing item {} (id={}) at {:?}",
-                item.value,
-                item.id,
-                Instant::now()
-            );
-            item
-        }, // Identity function with debug
-    );
-
-    // Collect results with timestamps
-    let mut results: Vec<(u32, TokioInstant, String)> = Vec::new();
-    tokio::pin!(result_stream);
-    while let Some(item) = result_stream.next().await {
-        let item = item.unwrap();
-        results.push((item.id, TokioInstant::now(), item.value.clone()));
-    }
-
-    // Group by key and check intervals and rate limiting
-    let mut per_key: HashMap<u32, Vec<(TokioInstant, String)>> = HashMap::new();
-    for (id, ts, val) in &results {
-        per_key.entry(*id).or_default().push((*ts, val.clone()));
-    }
-
-    for (id, times) in &per_key {
-        // Check interval between consecutive emissions
-        if times.len() > 1 {
-            for pair in times.windows(2) {
-                let diff = pair[1].0.duration_since(pair[0].0);
-                assert!(
-                    diff >= Duration::from_millis(throttle_interval_ms),
-                    "Key {}: Throttle interval violated: {:?} < {}ms",
-                    id,
-                    diff,
-                    throttle_interval_ms
-                );
-            }
-        }
-        // Check that in any window of size throttle_interval, no more than max_per_interval items are emitted
-        for i in 0..times.len() {
-            let start = times[i].0;
-            let mut count = 1;
-            for j in (i + 1)..times.len() {
-                if times[j].0.duration_since(start) < Duration::from_millis(throttle_interval_ms) {
-                    count += 1;
-                }
-            }
-            assert!(
-                count <= max_per_interval as usize,
-                "Key {}: More than max_per_interval items emitted in throttle window",
-                id
-            );
-        }
-    }
-
-    // Also verify that we get at least one item per key
-    assert!(
-        per_key.contains_key(&1) && per_key.contains_key(&2),
-        "Should have results for both keys"
-    );
-    // And that the number of results is less than or equal to the input
-    assert!(
-        results.len() <= data.len(),
-        "Throttling should reduce the number of emitted items"
-    );
-}
-
-#[tokio::test]
-async fn test_stateful_deduplicate_with_custom_comparison() {
-    let config = StateConfig::new();
-    let key_extractor: fn(&TestData) -> String = |data| data.id.to_string();
-    use std::time::Duration;
-    use tokio::time::sleep;
-
-    let mut data = Vec::new();
-    data.push(TestData {
-        id: 1,
-        value: "duplicate".to_string(),
-        count: 10,
-        is_new_session: None,
-    });
-    data.push(TestData {
-        id: 1,
-        value: "duplicate".to_string(),
-        count: 20,
-        is_new_session: None,
-    }); // Same key, should be deduplicated (within TTL)
-    sleep(Duration::from_millis(200)).await; // Sleep to exceed TTL
-    data.push(TestData {
-        id: 1,
-        value: "different".to_string(),
-        count: 30,
-        is_new_session: None,
-    }); // Should not be deduplicated
-    data.push(TestData {
-        id: 2,
-        value: "unique".to_string(),
-        count: 40,
-        is_new_session: None,
-    });
-
-    let stream = futures::stream::iter(data);
-    let result_stream = stream.stateful_deduplicate_rs2(
-        config,
-        key_extractor,
-        Duration::from_millis(100), // TTL is less than sleep, so deduplication should occur for the second item only
-        |item| item,                // Identity function for deduplication
-    );
-
-    let results: Vec<_> = result_stream
+    let results: Vec<TestData> = futures::stream::iter(data)
+        .stateful_throttle_drop_rs2(
+            config,
+            key_extractor,
+            1,
+            Duration::from_millis(150),
+            |item| item,
+        )
         .collect::<Vec<_>>()
         .await
         .into_iter()
         .map(|r| r.unwrap())
         .collect();
 
-    // With the current deduplication logic, only 2 items should be emitted
-    // (the first "duplicate" and "unique", the second "duplicate" is deduplicated)
-    assert_eq!(results.len(), 2);
-    assert_eq!(results[0].value, "duplicate");
-    assert_eq!(results[1].value, "unique");
+    let values: Vec<&str> = results.iter().map(|d| d.value.as_str()).collect();
+    assert_eq!(
+        values,
+        vec!["key1_a", "key2_a"],
+        "per-key budgets are independent; the first item of each key survives"
+    );
+}
+
+#[tokio::test]
+async fn test_stateful_deduplicate_ttl_readmission() {
+    // Dedup admits a key again once its TTL has lapsed. The old version slept
+    // while BUILDING the input Vec (before anything streamed), so all items
+    // arrived instantly, its comments described a scenario that never ran,
+    // and the "custom comparison" in its name was an identity function.
+    let config = StateConfig::new();
+    let key_extractor: fn(&TestData) -> String = |data| data.id.to_string();
+
+    let stream = timed_stream(vec![
+        (0, td(1, "admitted", 10)),
+        (0, td(2, "unique", 40)),
+        (50, td(1, "suppressed", 20)),   // within key 1's 200ms TTL
+        (450, td(1, "readmitted", 30)),  // TTL lapsed
+    ]);
+
+    let results: Vec<TestData> = stream
+        .stateful_deduplicate_rs2(config, key_extractor, Duration::from_millis(200), |item| item)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect();
+
+    let values: Vec<&str> = results.iter().map(|d| d.value.as_str()).collect();
+    assert_eq!(
+        values,
+        vec!["admitted", "unique", "readmitted"],
+        "duplicate within TTL suppressed; after TTL the key is admitted again"
+    );
 }
 
 #[tokio::test]

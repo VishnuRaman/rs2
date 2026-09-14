@@ -32,9 +32,9 @@ async fn queue_len_does_not_block_against_parked_consumer() {
     let parked = tokio::spawn(async move { rx.next().await });
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let len = tokio::time::timeout(Duration::from_millis(500), q2.len()).await;
-    assert!(len.is_ok(), "len() deadlocked against a parked consumer");
-    assert_eq!(len.unwrap(), 0);
+    // len() is now a sync atomic load — it structurally cannot block on the
+    // parked consumer (the original deadlock guarded against here).
+    assert_eq!(q2.len(), 0);
 
     parked.abort();
 }
@@ -42,20 +42,20 @@ async fn queue_len_does_not_block_against_parked_consumer() {
 #[tokio::test]
 async fn queue_len_tracks_enqueue_and_dequeue() {
     let q: Queue<i32> = Queue::unbounded();
-    assert_eq!(q.len().await, 0);
-    assert!(q.is_empty().await);
+    assert_eq!(q.len(), 0);
+    assert!(q.is_empty());
 
     for i in 0..5 {
         q.enqueue(i).await.unwrap();
     }
-    assert_eq!(q.len().await, 5);
-    assert!(!q.is_empty().await);
+    assert_eq!(q.len(), 5);
+    assert!(!q.is_empty());
 
     let mut rx = Box::pin(q.dequeue());
     for _ in 0..3 {
         rx.next().await.unwrap();
     }
-    assert_eq!(q.len().await, 2);
+    assert_eq!(q.len(), 2);
 }
 
 // ---------------------------------------------------------------------------

@@ -180,20 +180,82 @@ async fn test_multiple_operations() {
 
 #[tokio::test]
 async fn test_storage_with_config() {
+    // The storage must come FROM the config. The old version of this test
+    // built a config, dropped it on the floor, and exercised a hand-made
+    // InMemoryState — proving nothing about the config→storage wiring.
     let config = StateConfig {
         storage_type: StateStorageType::InMemory,
-        ttl: Duration::from_secs(30),
-        cleanup_interval: Duration::from_secs(5),
-        max_size: Some(100),
+        ttl: Duration::from_millis(150),
+        cleanup_interval: Duration::from_millis(150),
+        max_size: Some(2),
         custom_storage: None,
     };
+    let storage = config.create_storage_arc();
 
-    let storage = InMemoryState::new(Duration::from_secs(60));
+    // The configured max_size governs the created storage.
+    storage.set("a", b"1").await.unwrap();
+    storage.set("b", b"2").await.unwrap();
+    storage.set("c", b"3").await.unwrap();
+    assert!(!storage.exists("a").await, "configured max_size=2 must evict the oldest");
+    assert!(storage.exists("b").await);
+    assert!(storage.exists("c").await);
 
-    // Test basic operations with config
-    storage.set("test_key", b"test_value").await.unwrap();
-    let value = storage.get("test_key").await;
-    assert_eq!(value, Some(b"test_value".to_vec()));
+    // The configured TTL governs it too.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!storage.exists("c").await, "configured 150ms TTL must expire entries");
+}
+
+#[tokio::test]
+async fn test_custom_storage_type_without_storage_is_rejected() {
+    // `Custom` with no storage used to fall back to InMemory silently — the
+    // caller asked for their backend and got a different one with no signal.
+    let config = StateConfig {
+        storage_type: StateStorageType::Custom,
+        ttl: Duration::from_secs(30),
+        cleanup_interval: Duration::from_secs(5),
+        max_size: None,
+        custom_storage: None,
+    };
+    assert!(
+        config.validate().is_err(),
+        "Custom without custom_storage must fail validation"
+    );
+}
+
+#[tokio::test]
+async fn test_rewrite_refreshes_write_order_and_ttl() {
+    // Rewriting a key must move it to the BACK of the eviction order and
+    // restart its TTL clock. If `insert` failed to replace the old index
+    // tuple, the rewritten key would still be evicted as if it were old.
+    let storage = InMemoryState::new(Duration::from_secs(60)).with_max_size(2);
+
+    storage.set("a", b"1").await.unwrap();
+    storage.set("b", b"2").await.unwrap();
+    // Rewrite `a`: now `b` is the oldest by write time.
+    storage.set("a", b"1-rewritten").await.unwrap();
+    storage.set("c", b"3").await.unwrap();
+
+    assert!(
+        storage.exists("a").await,
+        "the rewritten key is the NEWER entry and must survive eviction"
+    );
+    assert!(!storage.exists("b").await, "b is the oldest write and must be evicted");
+    assert!(storage.exists("c").await);
+    assert_eq!(storage.get("a").await, Some(b"1-rewritten".to_vec()));
+
+    // TTL side of the same contract: a rewrite restarts the clock.
+    let storage = InMemoryState::new(Duration::from_millis(600));
+    storage.set("k", b"v1").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    storage.set("k", b"v2").await.unwrap(); // refresh at t=300
+    tokio::time::sleep(Duration::from_millis(400)).await; // t=700: 400 < 600 since rewrite
+    assert_eq!(
+        storage.get("k").await,
+        Some(b"v2".to_vec()),
+        "rewrite must restart the TTL clock"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await; // t=1200: expired
+    assert_eq!(storage.get("k").await, None);
 }
 
 #[tokio::test]
@@ -278,3 +340,85 @@ async fn test_rocksdb_storage_basic_operations() {
     assert_eq!(value, None);
 }
 */
+
+#[tokio::test]
+async fn test_custom_backend_receives_all_combinator_traffic() {
+    // The definitive "can I bring my own storage" test: a user-defined backend
+    // that records every call, driven through a real stateful combinator. The
+    // combinator's reads AND writes must land here — if any path fell back to
+    // the built-in store, the log and the final state would come up empty.
+    use async_trait::async_trait;
+    use futures::StreamExt as _;
+    use rs2_stream::state::stream_ext::StateAccess;
+    use rs2_stream::state::{CustomKeyExtractor, StatefulStreamExt};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct RecordingBackend {
+        data: Mutex<HashMap<String, Vec<u8>>>,
+        log: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl StateStorage for RecordingBackend {
+        async fn get(&self, key: &str) -> Option<Vec<u8>> {
+            self.log.lock().unwrap().push(format!("get:{key}"));
+            self.data.lock().unwrap().get(key).cloned()
+        }
+        async fn set(
+            &self,
+            key: &str,
+            value: &[u8],
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            self.log.lock().unwrap().push(format!("set:{key}"));
+            self.data.lock().unwrap().insert(key.to_string(), value.to_vec());
+            Ok(())
+        }
+        async fn delete(&self, key: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            self.data.lock().unwrap().remove(key);
+            Ok(())
+        }
+        async fn exists(&self, key: &str) -> bool {
+            self.data.lock().unwrap().contains_key(key)
+        }
+        async fn clear(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            self.data.lock().unwrap().clear();
+            Ok(())
+        }
+    }
+
+    let backend = Arc::new(RecordingBackend::default());
+    let config = StateConfig::new().with_custom_storage(backend.clone());
+
+    // A per-key counter through stateful_map + the typed update helper.
+    let items: Vec<String> = vec!["a".into(), "b".into(), "a".into()];
+    let counts: Vec<u64> = futures::stream::iter(items)
+        .stateful_map_rs2(
+            config,
+            CustomKeyExtractor::new(|k: &String| k.clone()),
+            |_item, state: StateAccess| {
+                Box::pin(async move { state.update(0u64, |n| n + 1).await })
+            },
+        )
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect();
+
+    assert_eq!(counts, vec![1, 1, 2], "per-key counting through the custom backend");
+
+    // The backend saw every read and write, in order, under the right keys...
+    let log = backend.log.lock().unwrap().clone();
+    assert_eq!(
+        log,
+        vec!["get:a", "set:a", "get:b", "set:b", "get:a", "set:a"],
+        "every combinator state operation must reach the user's backend"
+    );
+
+    // ...and holds the final state.
+    let data = backend.data.lock().unwrap();
+    assert_eq!(data.get("a").map(|b| b.as_slice()), Some(&b"2"[..]));
+    assert_eq!(data.get("b").map(|b| b.as_slice()), Some(&b"1"[..]));
+}

@@ -26,15 +26,16 @@ fn main() {
             key_field: None,
         };
 
-        // Check if the connector is healthy.
-        //
-        // `health_check` returns Err when no broker is reachable, so unwrapping
-        // it makes the example panic on any machine without Kafka running.
-        // Degrade cleanly instead.
+        // `health_check` reports an unreachable broker as `Ok(unhealthy)` with
+        // the reason attached; `Err` means the check could not run at all.
+        // Degrade cleanly on both rather than panicking on a machine with no
+        // Kafka running.
         match <KafkaConnector as StreamConnector<String>>::health_check(&connector).await {
-            Ok(true) => {}
-            Ok(false) => {
-                println!("Kafka connector is not healthy!");
+            Ok(h) if h.healthy => {
+                println!("Broker answered in {:?}.", h.latency);
+            }
+            Ok(h) => {
+                println!("Kafka is not healthy: {}", h.message);
                 return;
             }
             Err(e) => {

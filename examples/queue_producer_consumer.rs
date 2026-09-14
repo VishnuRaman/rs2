@@ -28,7 +28,7 @@ fn main() {
             }
 
             // Close the queue when done
-            producer_queue.close().await;
+            producer_queue.close();
             println!("Producer: Done, queue closed");
         });
 

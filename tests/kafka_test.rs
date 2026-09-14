@@ -37,7 +37,8 @@ impl KafkaTestEnvironment {
         for i in 0..30 {
             if <KafkaConnector as StreamConnector<String>>::health_check(&connector)
                 .await
-                .is_ok()
+                .map(|h| h.healthy)
+                .unwrap_or(false)
             {
                 break;
             }
@@ -91,8 +92,10 @@ async fn test_kafka_connector_with_testcontainers() {
 
     // ===== PART 1: Basic Connectivity Test =====
     println!("\n📡 PART 1: Testing basic connectivity");
-    let health = <KafkaConnector as StreamConnector<String>>::health_check(&env.connector).await;
-    assert!(health.is_ok(), "Kafka should be healthy");
+    let health = <KafkaConnector as StreamConnector<String>>::health_check(&env.connector)
+        .await
+        .expect("health check could not run");
+    assert!(health.healthy, "Kafka should be healthy: {}", health.message);
     println!("✅ Kafka is healthy and available");
 
     // ===== PART 2: Basic Producer/Consumer Test =====

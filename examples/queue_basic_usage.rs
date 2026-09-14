@@ -15,7 +15,7 @@ fn main() {
         }
 
         // Get the current queue length
-        let len = queue.len().await;
+        let len = queue.len();
         println!("Queue length: {}", len);
         assert_eq!(len, 3);
 
@@ -24,7 +24,7 @@ fn main() {
         // `dequeue()` ends only when the queue is closed — otherwise `recv()`
         // waits for a producer that may never send again, and the loop below
         // never terminates. Close first when you know no more items are coming.
-        queue.close().await;
+        queue.close();
 
         // Get a stream for dequeuing
         let mut dequeue_stream = queue.dequeue();
@@ -44,7 +44,7 @@ fn main() {
         }
         println!(
             "\nUnbounded queue: len={} capacity={:?}",
-            unbounded.len().await,
+            unbounded.len(),
             unbounded.capacity()
         );
 
@@ -57,9 +57,9 @@ fn main() {
                 drained.push(v);
             }
         }
-        println!("Drained: {:?}, len now {}", drained, unbounded.len().await);
+        println!("Drained: {:?}, len now {}", drained, unbounded.len());
         assert_eq!(drained, vec![0, 1, 2, 3, 4]);
-        assert_eq!(unbounded.len().await, 0, "len must drop as items are dequeued");
+        assert_eq!(unbounded.len(), 0, "len must drop as items are dequeued");
         println!("(capacity() is None for unbounded queues)");
     });
 }

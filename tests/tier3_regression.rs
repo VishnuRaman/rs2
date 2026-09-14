@@ -120,7 +120,7 @@ async fn valid_keys_still_extract_normally() {
             StateConfig::default(),
             FieldKeyExtractor::new("user_id"),
             0u64,
-            |acc, _i, _s| Box::pin(async move { Ok(acc + 1) }),
+            |acc, _i| Box::pin(async move { Ok(acc + 1) }),
         )
         .collect::<Vec<_>>()
         .await;

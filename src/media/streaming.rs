@@ -283,10 +283,14 @@ impl MediaStreamingService {
         })
     }
 
-    /// Gracefully shutdown the streaming service
-    pub async fn shutdown(&self) {
+    /// Gracefully shutdown the streaming service.
+    ///
+    /// Sync: closing the queue never suspends (same rule as
+    /// [`crate::queue::Queue::close`]). Chunks already queued still drain;
+    /// [`Self::get_chunk_stream`] then terminates.
+    pub fn shutdown(&self) {
         log::info!("Shutting down media streaming service");
-        self.chunk_queue.close().await;
+        self.chunk_queue.close();
     }
 }
 

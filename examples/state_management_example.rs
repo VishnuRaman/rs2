@@ -187,26 +187,12 @@ async fn main() {
             average_order_value: 0.0,
             last_order_id: String::new(),
         },
-        |acc, event, state_access| {
+        // The accumulator IS the persisted state now: the fold loads it from
+        // the configured store and writes it back. No manual get/set — the old
+        // form here ignored `acc` and hand-rolled both, a second state world.
+        |mut state, event| {
             let event = event.clone();
-            let state_access = state_access.clone();
             Box::pin(async move {
-                let mut state = if let Some(bytes) = state_access.get().await {
-                    serde_json::from_slice(&bytes).unwrap_or(AnalyticsState {
-                        total_revenue: 0.0,
-                        total_orders: 0,
-                        average_order_value: 0.0,
-                        last_order_id: String::new(),
-                    })
-                } else {
-                    AnalyticsState {
-                        total_revenue: 0.0,
-                        total_orders: 0,
-                        average_order_value: 0.0,
-                        last_order_id: String::new(),
-                    }
-                };
-
                 if event.event_type == "purchase" {
                     if let Some(amount_str) = event.data.get("amount") {
                         if let Ok(amount) = amount_str.parse::<f64>() {
@@ -218,10 +204,6 @@ async fn main() {
                         }
                     }
                 }
-
-                let state_bytes = serde_json::to_vec(&state).unwrap();
-                state_access.set(&state_bytes).await.unwrap();
-
                 Ok(state)
             })
         },

@@ -115,11 +115,11 @@ impl MediaPriorityQueue {
             }
         }
         // Buffer full, try to push to main queue without blocking
-        self.internal_queue.try_enqueue(item).await
+        self.internal_queue.try_enqueue(item)
     }
 
-    pub async fn close(&self) {
-        self.internal_queue.close().await;
+    pub fn close(&self) {
+        self.internal_queue.close();
     }
 
     pub async fn len(&self) -> usize {
@@ -127,6 +127,6 @@ impl MediaPriorityQueue {
             let buffer = self.priority_buffer.lock().await;
             buffer.len()
         };
-        buffer_len + self.internal_queue.len().await
+        buffer_len + self.internal_queue.len()
     }
 }

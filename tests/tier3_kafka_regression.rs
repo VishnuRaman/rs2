@@ -39,7 +39,8 @@ impl Env {
         for i in 0..30 {
             if <KafkaConnector as StreamConnector<String>>::health_check(&connector)
                 .await
-                .is_ok()
+                .map(|h| h.healthy)
+                .unwrap_or(false)
             {
                 break;
             }

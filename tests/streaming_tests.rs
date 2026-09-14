@@ -6,13 +6,21 @@ use tokio::runtime::Runtime;
 
 #[test]
 fn test_streaming_service_creation() {
-    // Test factory methods
-    let live_service = StreamingServiceFactory::create_live_streaming_service();
-    let file_service = StreamingServiceFactory::create_file_streaming_service();
-    let low_latency_service = StreamingServiceFactory::create_low_latency_service();
-
-    // Basic creation test - just ensure they don't panic
-    assert!(true);
+    // Each factory preset produces a working service with clean initial
+    // metrics. (This used to construct three services and `assert!(true)` —
+    // a tautology that could never fail.)
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for service in [
+            StreamingServiceFactory::create_live_streaming_service(),
+            StreamingServiceFactory::create_file_streaming_service(),
+            StreamingServiceFactory::create_low_latency_service(),
+        ] {
+            let metrics = service.get_metrics().await;
+            assert_eq!(metrics.items_processed, 0);
+            assert_eq!(metrics.errors, 0);
+        }
+    });
 }
 
 #[test]
@@ -57,31 +65,26 @@ fn test_streaming_service_live_stream() {
         // Start live stream
         let mut stream = service.start_live_stream(stream_config).await;
 
-        // Collect chunks
+        // Five awaited pulls yield exactly five chunks — the consumer drives
+        // the pace, so nothing is "lost to backpressure" on this path. (The
+        // old hedge `chunks.len() <= 5` also accepted zero chunks.)
         let mut chunks = Vec::new();
         for _ in 0..5 {
-            if let Some(chunk) = stream.next().await {
-                chunks.push(chunk);
-            }
+            chunks.push(stream.next().await.expect("live stream must keep producing"));
         }
 
-        // Verify we got chunks
-        assert!(!chunks.is_empty());
-        assert!(chunks.len() <= 5); // May be less due to backpressure
-
-        // Verify chunk properties
-        for chunk in chunks {
+        for (i, chunk) in chunks.iter().enumerate() {
             assert_eq!(chunk.stream_id, "test_live_stream");
-            assert_eq!(chunk.data.len(), 1024);
+            assert_eq!(chunk.sequence_number, i as u64, "sequences in order from 0");
+            assert_eq!(chunk.data.len(), 1024, "chunk_size from the config is honoured");
             assert!(!chunk.is_final);
         }
 
-        // Get metrics
+        // The producer may have created more chunks than we pulled; metrics
+        // count creation, so >= what we observed.
         let metrics = service.get_metrics().await;
-
-        // Verify metrics were updated
-        assert!(metrics.items_processed > 0);
-        assert!(metrics.bytes_processed > 0);
+        assert!(metrics.items_processed >= 5);
+        assert!(metrics.bytes_processed >= 5 * 1024);
     });
 }
 
@@ -111,29 +114,19 @@ fn test_streaming_service_shutdown() {
         // Create service
         let service = MediaStreamingService::new(512);
 
-        // Shutdown service
-        service.shutdown().await;
+        // Shutdown closes the underlying queue: the chunk stream must
+        // TERMINATE, not hang. (The old test fetched the stream, asserted
+        // `assert!(true)`, and never polled it — a closed and a hanging
+        // stream were indistinguishable.)
+        service.shutdown();
 
-        // Try to get chunk stream after shutdown
-        let chunk_stream = service.get_chunk_stream();
-
-        // Verify we can still get a stream (but it should be empty/closed)
-        assert!(true);
+        let mut chunk_stream = Box::pin(service.get_chunk_stream());
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            chunk_stream.next(),
+        )
+        .await
+        .expect("chunk stream must terminate after shutdown, not hang");
+        assert!(next.is_none(), "no phantom chunks after shutdown");
     });
-}
-
-// Helper function to create a test stream config
-fn create_test_stream_config(id: &str, chunk_size: usize) -> MediaStream {
-    let mut metadata = HashMap::new();
-    metadata.insert("test_key".to_string(), "test_value".to_string());
-
-    MediaStream {
-        id: id.to_string(),
-        user_id: 0,
-        content_type: MediaType::Video,
-        quality: QualityLevel::Low,
-        chunk_size,
-        created_at: Default::default(),
-        metadata,
-    }
 }

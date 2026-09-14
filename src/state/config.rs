@@ -154,6 +154,15 @@ impl StateConfig {
             return Err("Cleanup interval should be less than or equal to TTL".to_string());
         }
 
+        // `Custom` with no storage supplied would silently fall back to
+        // InMemory in create_storage — the caller asked for their backend and
+        // got a different one with no signal. Reject it here instead.
+        if matches!(self.storage_type, StateStorageType::Custom) && self.custom_storage.is_none() {
+            return Err(
+                "storage_type is Custom but no custom_storage was provided".to_string(),
+            );
+        }
+
         if let Some(max_size) = self.max_size {
             if max_size == 0 {
                 return Err("Max size cannot be zero".to_string());
