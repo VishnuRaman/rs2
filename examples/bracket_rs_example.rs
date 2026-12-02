@@ -1,9 +1,15 @@
 use futures_util::stream::StreamExt;
 use rs2_stream::rs2::*;
+use rs2_stream::rs2_stream_ext::RS2StreamExt;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use tokio::runtime::Runtime;
+
+
+/// Set by `release_resource` so the example can assert the finalizer ran —
+/// that guarantee is the whole reason to use bracket.
+static RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // Acquire a resource - returns a path to the file
 async fn acquire_resource() -> PathBuf {
@@ -14,6 +20,7 @@ async fn acquire_resource() -> PathBuf {
 // Release a resource
 async fn release_resource(path: PathBuf) {
     println!("Resource released: {}", path.display());
+    RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 // Use a resource
@@ -38,19 +45,48 @@ fn main() {
 
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
-        println!("Using bracket_rs extension method for resource management");
+        println!("=== bracket: the stream is built FROM the resource ===");
+        // When the stream needs the resource (here: the file path) to exist at
+        // all, use the free constructor — `use_fn` receives the resource.
+        let result = bracket(
+            acquire_resource(),
+            |path| use_resource(path),
+            release_resource,
+        )
+        .collect::<Vec<_>>()
+        .await;
 
-        // Use bracket_rs extension method to ensure resource is released
-        let result = empty::<i32>()
+        println!("Lines: {:?}", result);
+        assert_eq!(result.len(), 3, "all lines must be delivered");
+        assert!(
+            RELEASED.load(std::sync::atomic::Ordering::SeqCst),
+            "bracket must release the resource"
+        );
+
+        println!("\n=== bracket_rs: attach a resource lifetime to THIS stream ===");
+        // The method form: the receiver stream runs while the resource is
+        // held, and release fires when the stream ends. (Its old form took a
+        // `use_fn` and silently discarded the receiver.)
+        RELEASED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let out = from_iter(vec![10, 20, 30])
             .bracket_rs(
-                acquire_resource(),
-                |reader| use_resource(reader),
-                release_resource,
+                async {
+                    println!("Lifecycle resource acquired");
+                    "lease"
+                },
+                |lease| async move {
+                    println!("Lifecycle resource released: {lease}");
+                    RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
+                },
             )
             .collect::<Vec<_>>()
             .await;
 
-        println!("Lines: {:?}", result);
+        assert_eq!(out, vec![10, 20, 30], "the RECEIVER's items must flow through");
+        assert!(
+            RELEASED.load(std::sync::atomic::Ordering::SeqCst),
+            "release must run when the receiver completes"
+        );
     });
 
     // Clean up the sample file

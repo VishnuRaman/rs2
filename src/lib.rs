@@ -8,7 +8,7 @@ pub mod connectors;
 pub mod stream_configuration;
 pub mod stream_performance_metrics;
 
-pub mod media;
+pub mod priority_queue;
 pub mod rs2_result_stream_ext;
 pub mod rs2_stream_ext;
 
@@ -19,7 +19,6 @@ pub mod schema_validation;
 pub mod advanced_analytics;
 pub mod state;
 
-pub mod resource_manager;
 
 pub use pipeline::*;
 // Re-export all items from rs2 module at the crate root

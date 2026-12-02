@@ -31,6 +31,12 @@ exclude = [
     "screenshots/"
 ]
 
+[lib]
+# The criterion benches are the only bench targets; without this cargo also
+# runs the lib test harness for `cargo bench`, which rejects criterion flags
+# like --save-baseline.
+bench = false
+
 [dependencies]
 # The core futures traits, StreamExt, FuturesUnordered, mpsc channels, etc.
 futures = "0.3"
@@ -50,23 +56,28 @@ serde = { version = "1.0", features = ["derive"] }
 rdkafka = { version = "0.37.0"}
 serde_json = "1.0"
 log = "0.4.27"
-uuid = { version = "1.17.0", features = ["v4"] }
-chrono = { version = "0.4.41", features = ["serde"] }
 quickcheck = "1.0.3"
-sha2 = "0.10.9"
 num_cpus = "1.17.0"
 rand = "0.8.5"
 thiserror = "1.0.69"
 base64 = "0.21.7"
 jsonschema = "0.30.0"
-lazy_static = "1.4"
 
 
 
 [dev-dependencies]
+# Mirrors the regular dependency so integration tests can inspect raw
+# record keys (nothing in the public API exposes them).
+rdkafka = { version = "0.37.0" }
+# used only by benches/examples since the media module was removed
+sha2 = "0.10.9"
+chrono = { version = "0.4.41", features = ["serde"] }
 testcontainers = { version = "0.24.0", features = ["blocking"] }
 testcontainers-modules = { version = "0.12.1", features = ["kafka", "redis"] }
 tokio-test = "0.4.4"
+# test-util only for tests: enables tokio::time::pause / start_paused, which
+# gives timing tests a virtual clock instead of load-sensitive wall time.
+tokio = { version = "1.0", features = ["full", "test-util"] }
 once_cell = "1.19.0"
 serial_test = "3.0.0"
 rand = "0.8.5"
@@ -87,10 +98,6 @@ harness = false
 
 [[bench]]
 name = "memory_usage"
-harness = false
-
-[[bench]]
-name = "ecosystem_comparison"
 harness = false
 
 [[bench]]

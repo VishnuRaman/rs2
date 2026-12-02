@@ -76,11 +76,16 @@ async fn heavy_cpu_task(x: i32) -> (String, f64) {
 // I/O simulation task - should show excellent parallel benefits
 async fn io_simulation_task(x: i32) -> String {
     // Simulate variable database/network delays
+    // Scaled down ~7x from 5/15/30/50ms. Concurrency scaling is a property of
+    // the RATIO of total sleep to concurrency, so the curve is identical while
+    // each iteration costs a seventh as much — which buys back the sample
+    // count that actually drives statistical accuracy. 1ms stays comfortably
+    // above tokio's timer granularity.
     let delay = match x % 10 {
-        0..=2 => Duration::from_millis(5),  // Fast queries
-        3..=6 => Duration::from_millis(15), // Medium queries
-        7..=8 => Duration::from_millis(30), // Slow queries
-        _ => Duration::from_millis(50),     // Very slow queries
+        0..=2 => Duration::from_millis(1),  // Fast queries
+        3..=6 => Duration::from_millis(2),  // Medium queries
+        7..=8 => Duration::from_millis(4),  // Slow queries
+        _ => Duration::from_millis(8),      // Very slow queries
     };
 
     tokio::time::sleep(delay).await;
@@ -115,11 +120,19 @@ async fn variable_workload_task(x: i32) -> i32 {
     black_box(result)
 }
 
+/// Sorted, de-duplicated concurrency levels. Benchmark IDs are derived from
+/// these, and Criterion aborts the whole binary on a duplicate ID.
+fn unique_levels(mut levels: Vec<usize>) -> Vec<usize> {
+    levels.sort_unstable();
+    levels.dedup();
+    levels
+}
+
 fn bench_parallel_processing_comprehensive(c: &mut Criterion) {
     let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("parallel_processing_comprehensive");
-    group.measurement_time(Duration::from_secs(20));
-    group.sample_size(30);
+    group.measurement_time(Duration::from_secs(10));
+    group.sample_size(100);
 
     // Test configurations: (task_name, data_size, description)
     let test_configs = vec![
@@ -140,7 +153,7 @@ fn bench_parallel_processing_comprehensive(c: &mut Criterion) {
         ),
         (
             "io_simulation",
-            200,
+            100,
             "I/O simulation - excellent parallel benefits",
         ),
         (
@@ -209,6 +222,9 @@ fn bench_parallel_processing_comprehensive(c: &mut Criterion) {
             "variable_workload" => vec![4, 8, 16], // Medium-high for load balancing
             _ => vec![4],
         };
+        // Criterion panics on a repeated benchmark ID, and `num_cpus::get()`
+        // coincides with a listed level on any 2-, 4- or 8-core machine.
+        let concurrency_levels = unique_levels(concurrency_levels);
 
         for concurrency in concurrency_levels {
             // Parallel ordered processing
@@ -324,16 +340,20 @@ fn bench_parallel_processing_comprehensive(c: &mut Criterion) {
 fn bench_parallel_scaling(c: &mut Criterion) {
     let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("parallel_scaling");
-    group.measurement_time(Duration::from_secs(15));
-    group.sample_size(25);
+    group.measurement_time(Duration::from_secs(10));
+    group.sample_size(100);
 
     let data_size = 100; // Fixed size for scaling test
     let max_concurrency = (num_cpus::get() * 2).min(32); // Cap at 32 to keep benchmarks reasonable
 
     // Test scaling from 1 to max_concurrency for different workload types
-    for concurrency in [1, 2, 4, 8, 16, max_concurrency]
-        .iter()
-        .filter(|&&c| c <= max_concurrency)
+    for concurrency in unique_levels(
+        [1, 2, 4, 8, 16, max_concurrency]
+            .into_iter()
+            .filter(|&c| c <= max_concurrency)
+            .collect(),
+    )
+    .iter()
     {
         let concurrency = *concurrency;
 
@@ -413,8 +433,8 @@ fn bench_parallel_scaling(c: &mut Criterion) {
 fn bench_ordered_vs_unordered(c: &mut Criterion) {
     let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("ordered_vs_unordered");
-    group.measurement_time(Duration::from_secs(12));
-    group.sample_size(20);
+    group.measurement_time(Duration::from_secs(10));
+    group.sample_size(200);
 
     let data_size = 200;
     let concurrency = num_cpus::get();
@@ -510,7 +530,7 @@ fn bench_concurrency_optimization(c: &mut Criterion) {
     let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("concurrency_optimization");
     group.measurement_time(Duration::from_secs(10));
-    group.sample_size(15);
+    group.sample_size(50);
 
     let data_size = 150;
     let max_concurrency = num_cpus::get() * 4; // Test beyond CPU count
@@ -581,8 +601,8 @@ fn bench_concurrency_optimization(c: &mut Criterion) {
 fn bench_map_parallel_functions(c: &mut Criterion) {
     let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("map_parallel_functions");
-    group.measurement_time(Duration::from_secs(15));
-    group.sample_size(20);
+    group.measurement_time(Duration::from_secs(10));
+    group.sample_size(100);
 
     // Test configurations: (task_name, data_size, description)
     let test_configs = vec![
@@ -603,7 +623,7 @@ fn bench_map_parallel_functions(c: &mut Criterion) {
         ),
         (
             "io_simulation",
-            200,
+            100,
             "I/O simulation - excellent parallel benefits",
         ),
         (
@@ -758,6 +778,7 @@ fn bench_map_parallel_functions(c: &mut Criterion) {
             "heavy_cpu" => vec![2, 4, 8, num_cpus::get()], // Up to CPU count
             _ => vec![4],
         };
+        let concurrency_levels = unique_levels(concurrency_levels);
 
         for concurrency in concurrency_levels {
             // map_parallel_with_concurrency_rs2 (custom concurrency)
@@ -846,8 +867,8 @@ fn heavy_cpu_work(x: i32) -> (String, f64) {
 fn bench_map_parallel_vs_par_eval_map(c: &mut Criterion) {
     let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("map_parallel_vs_par_eval_map");
-    group.measurement_time(Duration::from_secs(15));
-    group.sample_size(20);
+    group.measurement_time(Duration::from_secs(10));
+    group.sample_size(100);
 
     let data_size = 200;
     let concurrency = num_cpus::get();

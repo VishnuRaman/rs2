@@ -592,3 +592,28 @@ fn test_metrics_integration_scenario() {
     // Verify name was set correctly
     assert_eq!(metrics.name.unwrap(), "integration_test");
 }
+
+#[test]
+fn test_is_healthy_boundaries_are_exclusive() {
+    // The comparisons are strict `<`: a stream EXACTLY at a threshold is
+    // already unhealthy. Every other test probes values on either side of the
+    // thresholds, so a drift to `<=` would pass all of them.
+    let mut metrics = StreamMetrics::new(); // default: 0.1 rate, 5 consecutive
+
+    metrics.error_rate = 0.1;
+    metrics.consecutive_errors = 0;
+    assert!(
+        !metrics.is_healthy(),
+        "error_rate exactly at max_error_rate is unhealthy"
+    );
+
+    metrics.error_rate = 0.0;
+    metrics.consecutive_errors = 5;
+    assert!(
+        !metrics.is_healthy(),
+        "consecutive_errors exactly at the max is unhealthy"
+    );
+
+    metrics.consecutive_errors = 4;
+    assert!(metrics.is_healthy(), "one below the max is healthy");
+}

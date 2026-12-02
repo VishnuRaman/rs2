@@ -402,6 +402,20 @@ async fn main() {
     // 1. Setup connectors and configs
     let kafka_brokers = "localhost:9092";
     let connector = KafkaConnector::new(kafka_brokers).with_consumer_group("prod-group");
+
+    // This example needs a live broker; without one it would block forever
+    // waiting on a consumer that can never connect.
+    if !<KafkaConnector as StreamConnector<UserActivity>>::health_check(&connector)
+        .await
+        .map(|h| h.healthy)
+        .unwrap_or(false)
+    {
+        println!("No Kafka broker reachable at {kafka_brokers} — skipping.");
+        println!("Start one, e.g.:");
+        println!("  docker run -p 9092:9092 apache/kafka:latest");
+        return;
+    }
+
     let producer_config = KafkaConfig {
         topic: "validated-activity".to_string(),
         ..Default::default()
@@ -471,7 +485,7 @@ async fn main() {
         },
         "required": ["id", "user_id", "activity_type", "timestamp", "metadata"]
     });
-    let schema_validator = JsonSchemaValidator::new("user-activity-v1", user_activity_schema);
+    let schema_validator = JsonSchemaValidator::try_new("user-activity-v1", user_activity_schema).expect("valid schema");
 
     // --- Kafka source and schema validation ---
     let raw_activity_stream = <KafkaConnector as StreamConnector<String>>::from_source(
@@ -480,9 +494,15 @@ async fn main() {
     )
     .await
     .expect("Failed to connect to Kafka source");
+    // The topic carries JSON text, read here as `String`. Validate the parsed
+    // document, not the string: a `String` serializes to a JSON *string*, which
+    // can never satisfy an object schema, so validating it directly rejected
+    // every message and the pipeline produced nothing at all.
     let schema_validated_stream = raw_activity_stream
+        .filter_map(|json| async move { serde_json::from_str::<serde_json::Value>(&json).ok() })
+        .boxed()
         .with_schema_validation_rs2(schema_validator)
-        .filter_map(|json| async move { serde_json::from_str::<UserActivity>(&json).ok() })
+        .filter_map(|doc| async move { serde_json::from_value::<UserActivity>(doc).ok() })
         .boxed();
     let validated_stream = schema_validated_stream.map_rs2(validate_activity).boxed();
 
@@ -586,7 +606,9 @@ async fn main() {
                 })
             }
         )
-        .sink(|_| Box::pin(async {}))
+        // NOTE: no trailing `.sink(..)` here. `branch` is itself a terminal —
+        // it consumes the stream and fans it out — so a sink after it would
+        // never receive anything. `validate()` now rejects that ordering.
         .run()
         .await
         .expect("Pipeline run failed");

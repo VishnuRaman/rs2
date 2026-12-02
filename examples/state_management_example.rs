@@ -187,26 +187,12 @@ async fn main() {
             average_order_value: 0.0,
             last_order_id: String::new(),
         },
-        |acc, event, state_access| {
+        // The accumulator IS the persisted state now: the fold loads it from
+        // the configured store and writes it back. No manual get/set — the old
+        // form here ignored `acc` and hand-rolled both, a second state world.
+        |mut state, event| {
             let event = event.clone();
-            let state_access = state_access.clone();
             Box::pin(async move {
-                let mut state = if let Some(bytes) = state_access.get().await {
-                    serde_json::from_slice(&bytes).unwrap_or(AnalyticsState {
-                        total_revenue: 0.0,
-                        total_orders: 0,
-                        average_order_value: 0.0,
-                        last_order_id: String::new(),
-                    })
-                } else {
-                    AnalyticsState {
-                        total_revenue: 0.0,
-                        total_orders: 0,
-                        average_order_value: 0.0,
-                        last_order_id: String::new(),
-                    }
-                };
-
                 if event.event_type == "purchase" {
                     if let Some(amount_str) = event.data.get("amount") {
                         if let Ok(amount) = amount_str.parse::<f64>() {
@@ -218,10 +204,6 @@ async fn main() {
                         }
                     }
                 }
-
-                let state_bytes = serde_json::to_vec(&state).unwrap();
-                state_access.set(&state_bytes).await.unwrap();
-
                 Ok(state)
             })
         },
@@ -255,7 +237,7 @@ async fn main() {
             timestamp: 2000,
             data: {
                 let mut data = HashMap::new();
-                data.insert("amount".to_string(), "100.0".to_string());
+                data.insert("amount".to_string(), "900.0".to_string()); // over the 800 single-purchase threshold
                 data.insert("product".to_string(), "book".to_string());
                 data
             },
@@ -272,7 +254,7 @@ async fn main() {
             timestamp: 4000,
             data: {
                 let mut data = HashMap::new();
-                data.insert("amount".to_string(), "50.0".to_string());
+                data.insert("amount".to_string(), "250.0".to_string()); // pushes the running total past 1000
                 data.insert("product".to_string(), "magazine".to_string());
                 data
             },
@@ -342,7 +324,7 @@ async fn main() {
     }
 
     // Example 4: Window Processing
-    println!("\n4. Window Processing - Sliding window analytics");
+    println!("\n4. Window Processing - Tumbling window analytics");
     let events4 = tokio_stream::iter(vec![
         UserEvent {
             user_id: "user1".to_string(),
@@ -521,4 +503,61 @@ async fn main() {
     }
 
     println!("\n=== State Management Example Complete ===");
+    // --- sliding vs tumbling windows ----------------------------------------
+    // `stateful_window_rs2` is tumbling: each window is disjoint. The
+    // `_advanced` form adds a slide size and control over partial windows at
+    // stream end.
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    struct Reading {
+        sensor: String,
+        value: u32,
+    }
+
+    let readings: Vec<Reading> = (1..=7)
+        .map(|value| Reading { sensor: "s1".to_string(), value })
+        .collect();
+
+    // Tumbling: window_size 3, slide defaults to 3 -> [1,2,3] [4,5,6], 7 dropped.
+    let tumbling = futures::stream::iter(readings.clone())
+        .stateful_window_rs2_advanced(
+            StateConfig::default(),
+            CustomKeyExtractor::new(|r: &Reading| r.sensor.clone()),
+            3,
+            None,
+            false, // emit_partial: drop the trailing incomplete window
+            |window: Vec<Reading>, _state| {
+                Box::pin(async move {
+                    Ok(window.iter().map(|r| r.value).collect::<Vec<_>>())
+                })
+            },
+        )
+        .collect::<Vec<_>>()
+        .await;
+    println!("\n--- windows ---");
+    println!(
+        "tumbling(3)          -> {:?}",
+        tumbling.iter().filter_map(|r| r.as_ref().ok()).collect::<Vec<_>>()
+    );
+
+    // Sliding: window_size 3, slide 1 -> overlapping windows.
+    let sliding = futures::stream::iter(readings.clone())
+        .stateful_window_rs2_advanced(
+            StateConfig::default(),
+            CustomKeyExtractor::new(|r: &Reading| r.sensor.clone()),
+            3,
+            Some(1), // slide by 1: each window shares two items with the last
+            true,    // emit_partial: keep whatever is left at stream end
+            |window: Vec<Reading>, _state| {
+                Box::pin(async move {
+                    Ok(window.iter().map(|r| r.value).collect::<Vec<_>>())
+                })
+            },
+        )
+        .collect::<Vec<_>>()
+        .await;
+    println!(
+        "sliding(3, slide 1)  -> {:?}",
+        sliding.iter().filter_map(|r| r.as_ref().ok()).collect::<Vec<_>>()
+    );
+
 }

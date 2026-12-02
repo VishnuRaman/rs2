@@ -195,11 +195,13 @@ let config = StateConfigs::high_performance();
 // - Session tracking with frequent updates
 
 // Example: Rate limiting with high performance
-events.stateful_throttle_rs2(
+// Events past the limit are DROPPED, not delayed.
+events.stateful_throttle_drop_rs2(
     StateConfigs::high_performance(),
     CustomKeyExtractor::new(|event| event.user_id.clone()),
     100, // 100 events per window
     Duration::from_secs(60), // 1 minute window
+    |event| event,
 )
 ```
 
@@ -1107,7 +1109,7 @@ Advanced grouping with configurable emission triggers. This operation provides f
 - Multi-tenant processing with timeouts
 
 #### 13. Advanced Stateful Window
-**File**: [stateful_window_example.rs](../examples/stateful_window_example.rs)
+**File**: [sliding_window_example.rs](../examples/sliding_window_example.rs)
 
 Advanced windowing with sliding window support and partial emission control. This operation provides sophisticated window management.
 
@@ -1149,7 +1151,7 @@ This example shows how to:
 | **Filter** | ⭐⭐ | Medium | Event filtering | [stateful_filter_example.rs](../examples/stateful_filter_example.rs) |
 | **Fold** | ⭐⭐⭐ | High | State accumulation | [state_management_example.rs](../examples/state_management_example.rs) |
 | **Window** | ⭐⭐⭐ | High | Time-based processing | [state_management_example.rs](../examples/state_management_example.rs) |
-| **Window Advanced** | ⭐⭐⭐⭐ | High | Sliding/tumbling windows | [stateful_window_example.rs](../examples/stateful_window_example.rs) |
+| **Window Advanced** | ⭐⭐⭐⭐ | High | Sliding/tumbling windows | [sliding_window_example.rs](../examples/sliding_window_example.rs) |
 | **Join** | ⭐⭐⭐⭐ | High | Stream correlation | [state_management_example.rs](../examples/state_management_example.rs) |
 | **Reduce** | ⭐⭐⭐ | High | Aggregations | [stateful_reduce_example.rs](../examples/stateful_reduce_example.rs) |
 | **Group By** | ⭐⭐⭐ | High | Group processing | [stateful_group_by_example.rs](../examples/stateful_group_by_example.rs) |

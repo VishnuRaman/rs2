@@ -208,88 +208,38 @@ fn test_group_adjacent_by_edge_cases() {
     });
 }
 
-#[test]
-fn test_interrupt_when() {
-    let rt = Runtime::new().unwrap();
-    rt.block_on(async {
-        // Create a rs2_stream that emits numbers every 50ms
-        let stream = from_iter(0..100).throttle_rs2(Duration::from_millis(50));
+#[tokio::test(start_paused = true)]
+async fn test_interrupt_when() {
+    // Virtual clock: throttled items land at exactly 0, 50, 100, 150ms; the
+    // interrupt fires at 175ms — exactly four items, no "3-4 depending on
+    // timing" range.
+    let stream = from_iter(0..100).throttle_rs2(Duration::from_millis(50));
+    let interrupt_signal = tokio::time::sleep(Duration::from_millis(175));
+    let result1 = interrupt_when(stream, interrupt_signal)
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(result1, vec![0, 1, 2, 3]);
 
-        // Create a future that completes after 175ms
-        // This should allow approximately 3-4 items to be emitted
-        let interrupt_signal = tokio::time::sleep(Duration::from_millis(175));
-
-        // Using the function directly
-        let result1 = interrupt_when(stream, interrupt_signal)
-            .collect::<Vec<_>>()
-            .await;
-
-        // We expect 3-4 items (0, 1, 2, possibly 3)
-        // The exact number can vary slightly due to timing, so we check a range
-        assert!(
-            result1.len() >= 3 && result1.len() <= 4,
-            "Expected 3-4 items, got {}",
-            result1.len()
-        );
-
-        // Check that the items are the expected ones
-        for (i, &item) in result1.iter().enumerate() {
-            assert_eq!(item, i as i32);
-        }
-
-        // Create a new rs2_stream and signal for testing the extension method
-        let stream2 = from_iter(0..100).throttle_rs2(Duration::from_millis(50));
-        let interrupt_signal2 = tokio::time::sleep(Duration::from_millis(175));
-
-        // Using the extension trait
-        let result2 = stream2
-            .interrupt_when_rs2(interrupt_signal2)
-            .collect::<Vec<_>>()
-            .await;
-
-        // We expect similar results as with the direct function
-        assert!(
-            result2.len() >= 3 && result2.len() <= 4,
-            "Expected 3-4 items, got {}",
-            result2.len()
-        );
-
-        // Check that the items are the expected ones
-        for (i, &item) in result2.iter().enumerate() {
-            assert_eq!(item, i as i32);
-        }
-    });
+    let stream2 = from_iter(0..100).throttle_rs2(Duration::from_millis(50));
+    let interrupt_signal2 = tokio::time::sleep(Duration::from_millis(175));
+    let result2 = stream2
+        .interrupt_when_rs2(interrupt_signal2)
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(result2, vec![0, 1, 2, 3]);
 }
 
-#[test]
-fn test_interrupt_when_immediate() {
-    let rt = Runtime::new().unwrap();
-    rt.block_on(async {
-        // Create a rs2_stream that emits numbers every 50ms
-        // This gives the interrupt signal time to be detected
-        let stream = from_iter(0..100).throttle_rs2(Duration::from_millis(50));
-
-        // Create a future that completes after a very short delay
-        // This ensures the interrupt signal has time to be registered
-        let interrupt_signal = tokio::time::sleep(Duration::from_millis(10));
-
-        // The rs2_stream should be interrupted after the signal completes
-        let result = interrupt_when(stream, interrupt_signal)
-            .collect::<Vec<_>>()
-            .await;
-
-        // We expect very few items (possibly none) since the interrupt signal completes quickly
-        assert!(
-            result.len() < 3,
-            "Expected fewer than 3 items, got {}",
-            result.len()
-        );
-
-        // Check that the items are the expected ones (if any)
-        for (i, &item) in result.iter().enumerate() {
-            assert_eq!(item, i as i32);
-        }
-    });
+#[tokio::test(start_paused = true)]
+async fn test_interrupt_when_immediate() {
+    // The throttled stream emits its first item immediately at t=0; the
+    // interrupt fires at t=10ms, before the second item at t=50ms. Exactly one
+    // item — pinned, not "fewer than 3".
+    let stream = from_iter(0..100).throttle_rs2(Duration::from_millis(50));
+    let interrupt_signal = tokio::time::sleep(Duration::from_millis(10));
+    let result = interrupt_when(stream, interrupt_signal)
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(result, vec![0]);
 }
 
 #[test]
@@ -313,74 +263,54 @@ fn test_interrupt_when_completed_stream() {
 }
 
 #[test]
-fn test_either() {
+fn test_race() {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
-        // Test with two streams that produce values at different times
+        // `race` is a biased ready-select: both streams are drained, ties go
+        // to s1, and when one ends the other continues alone. With two
+        // always-ready streams every tie goes to s1, so the output is exactly
+        // s1 then s2. (The old comments claimed the second stream was
+        // "cancelled" — the opposite of the implemented contract — and the
+        // assertions hedged with contains().)
         let s1 = from_iter(vec![1, 2, 3]);
         let s2 = from_iter(vec![10, 20, 30]);
+        let result1 = race(s1, s2).collect::<Vec<_>>().await;
+        assert_eq!(result1, vec![1, 2, 3, 10, 20, 30]);
 
-        // Using the function directly
-        let result1 = either(s1, s2).collect::<Vec<_>>().await;
-
-        // We expect to get values from the first rs2_stream only, since it's selected first
-        // and then the second rs2_stream is cancelled
-        // Note: The actual behavior depends on the implementation details
-        // So we just check that we got all values from the first rs2_stream
-        assert!(result1.contains(&1) && result1.contains(&2) && result1.contains(&3));
-
-        // Using the extension trait
         let s3 = from_iter(vec![1, 2, 3]);
         let s4 = from_iter(vec![10, 20, 30]);
-        let result2 = s3.either_rs2(s4).collect::<Vec<_>>().await;
-
-        // We expect the same result as with the direct function
-        // Note: The actual behavior depends on the implementation details
-        // So we just check that we got all values from the first rs2_stream
-        assert!(result2.contains(&1) && result2.contains(&2) && result2.contains(&3));
+        let result2 = s3.race_rs2(s4).collect::<Vec<_>>().await;
+        assert_eq!(result2, vec![1, 2, 3, 10, 20, 30]);
     });
 }
 
-#[test]
-fn test_either_with_different_timing() {
-    let rt = Runtime::new().unwrap();
-    rt.block_on(async {
-        // Create two streams with different timing
-        let fast_stream = stream! {
-            yield 1;
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            yield 2;
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            yield 3;
-        };
+#[tokio::test(start_paused = true)]
+async fn test_race_with_different_timing() {
+    // On the virtual clock the interleaving is exact: fast yields 1@0, 2@10,
+    // 3@120; slow yields 10@50, 20@60. Readiness order: 1, 2, 10, 20, 3.
+    // (The old wall-clock version hedged with contains() on all values.)
+    let fast_stream = stream! {
+        yield 1;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        yield 2;
+        tokio::time::sleep(Duration::from_millis(110)).await;
+        yield 3;
+    };
+    let slow_stream = stream! {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        yield 10;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        yield 20;
+    };
 
-        let slow_stream = stream! {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            yield 10;
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            yield 20;
-        };
-
-        // The either combinator will select values from whichever rs2_stream produces first
-        let result = either(fast_stream.boxed(), slow_stream.boxed())
-            .collect::<Vec<_>>()
-            .await;
-
-        // We expect to get values from the fast rs2_stream first (1, 2),
-        // then from the slow rs2_stream when the fast rs2_stream is waiting longer (10, 20)
-        // Note: The actual behavior depends on the timing, which can be non-deterministic in tests
-        // So we just check that we got some values from both streams
-        assert!(
-            result.contains(&1)
-                && result.contains(&2)
-                && result.contains(&10)
-                && result.contains(&20)
-        );
-    });
+    let result = race(fast_stream.boxed(), slow_stream.boxed())
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(result, vec![1, 2, 10, 20, 3]);
 }
 
 #[test]
-fn test_either_with_empty_stream() {
+fn test_race_with_empty_stream() {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
         // Test with one empty rs2_stream and one non-empty rs2_stream
@@ -388,7 +318,7 @@ fn test_either_with_empty_stream() {
         let non_empty_stream = from_iter(vec![1, 2, 3]);
 
         // The either combinator should switch to the non-empty rs2_stream when the empty rs2_stream completes
-        let result1 = either(empty_stream, non_empty_stream)
+        let result1 = race(empty_stream, non_empty_stream)
             .collect::<Vec<_>>()
             .await;
         assert_eq!(result1, vec![1, 2, 3]);
@@ -398,7 +328,7 @@ fn test_either_with_empty_stream() {
         let empty_stream2 = from_iter(Vec::<i32>::new());
 
         // The either combinator should complete immediately with no values
-        let result2 = either(empty_stream1, empty_stream2)
+        let result2 = race(empty_stream1, empty_stream2)
             .collect::<Vec<_>>()
             .await;
         assert_eq!(result2, Vec::<i32>::new());
@@ -406,7 +336,7 @@ fn test_either_with_empty_stream() {
 }
 
 #[test]
-fn test_either_with_early_completion() {
+fn test_race_with_early_completion() {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
         // Test with one rs2_stream that completes early and one that continues
@@ -414,7 +344,7 @@ fn test_either_with_early_completion() {
         let long_stream = from_iter(vec![10, 20, 30, 40]);
 
         // The either combinator should switch to the long rs2_stream when the short rs2_stream completes
-        let result = either(short_stream, long_stream).collect::<Vec<_>>().await;
+        let result = race(short_stream, long_stream).collect::<Vec<_>>().await;
         assert_eq!(result, vec![1, 2, 10, 20, 30, 40]);
     });
 }
@@ -816,14 +746,14 @@ fn test_filter_map_none_filtered() {
 }
 
 #[test]
-fn test_group_by_basic() {
+fn test_group_adjacent_basic() {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
         // Create a stream with mixed values
         let numbers = from_iter(vec![1, 1, 2, 2, 3, 3, 2, 1]);
 
         // Group by even/odd (using modulo 2)
-        let result = group_by(numbers, |&x| x % 2).collect::<Vec<_>>().await;
+        let result = group_adjacent_by(numbers, |&x| x % 2).collect::<Vec<_>>().await;
 
         // Should group consecutive elements with the same key
         assert_eq!(
@@ -840,14 +770,14 @@ fn test_group_by_basic() {
 }
 
 #[test]
-fn test_group_by_empty_stream() {
+fn test_group_adjacent_empty_stream() {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
         // Create an empty stream
         let empty: RS2Stream<i32> = from_iter(vec![]);
 
         // Group by even/odd
-        let result = group_by(empty, |&x| x % 2).collect::<Vec<_>>().await;
+        let result = group_adjacent_by(empty, |&x| x % 2).collect::<Vec<_>>().await;
 
         // Result should be an empty vector
         assert_eq!(result, Vec::<(i32, Vec<i32>)>::new());
@@ -855,14 +785,14 @@ fn test_group_by_empty_stream() {
 }
 
 #[test]
-fn test_group_by_all_same_key() {
+fn test_group_adjacent_all_same_key() {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
         // Create a stream where all elements have the same key
         let numbers = from_iter(vec![2, 4, 6, 8, 10]);
 
         // Group by even/odd (all are even)
-        let result = group_by(numbers, |&x| x % 2).collect::<Vec<_>>().await;
+        let result = group_adjacent_by(numbers, |&x| x % 2).collect::<Vec<_>>().await;
 
         // Should produce a single group with all elements
         assert_eq!(
@@ -875,14 +805,14 @@ fn test_group_by_all_same_key() {
 }
 
 #[test]
-fn test_group_by_unique_keys() {
+fn test_group_adjacent_unique_keys() {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
         // Create a stream where each element has a unique key
         let numbers = from_iter(vec![1, 2, 3, 4, 5]);
 
         // Group by the value itself (each value is its own group)
-        let result = group_by(numbers, |&x| x).collect::<Vec<_>>().await;
+        let result = group_adjacent_by(numbers, |&x| x).collect::<Vec<_>>().await;
 
         // Should produce a separate group for each element
         assert_eq!(
@@ -899,7 +829,7 @@ fn test_group_by_unique_keys() {
 }
 
 #[test]
-fn test_group_by_complex_key() {
+fn test_group_adjacent_complex_key() {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
         // Create a stream of strings
@@ -913,7 +843,7 @@ fn test_group_by_complex_key() {
         ]);
 
         // Group by first letter
-        let result = group_by(words, |s| s.chars().next().unwrap())
+        let result = group_adjacent_by(words, |s| s.chars().next().unwrap())
             .collect::<Vec<_>>()
             .await;
 
@@ -940,6 +870,16 @@ fn test_take_while_basic() {
         let result = take_while(numbers, |&x| async move { x < 4 })
             .collect::<Vec<_>>()
             .await;
+
+        // Prefix semantics, not filtering: an item AFTER the first failure is
+        // never emitted even if it satisfies the predicate. Every other case
+        // in this file uses a monotonic predicate over sorted input, which a
+        // plain filter passes identically.
+        let non_monotonic = from_iter(vec![1, 2, 5, 3]);
+        let stopped = take_while(non_monotonic, |&x| async move { x < 4 })
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(stopped, vec![1, 2], "take_while must stop at 5, not skip it");
 
         // Should contain elements 1, 2, 3
         assert_eq!(result, vec![1, 2, 3]);
@@ -1032,6 +972,14 @@ fn test_drop_while_basic() {
 
         // Should contain elements 4, 5
         assert_eq!(result, vec![4, 5]);
+
+        // Prefix semantics: dropping stops at the FIRST failing item; a later
+        // item that matches the predicate is still emitted.
+        let non_monotonic = from_iter(vec![1, 5, 2, 3]);
+        let resumed = drop_while(non_monotonic, |&x| async move { x < 4 })
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(resumed, vec![5, 2, 3], "2 and 3 come after the drop phase ended");
     });
 }
 

@@ -134,7 +134,10 @@ async fn main() {
     let dedup_by_timestamp = futures::stream::iter(events.clone())
         .stateful_deduplicate_rs2(
             config.clone(),
-            CustomKeyExtractor::new(|event: &Event| (event.timestamp / 100).to_string()), // 100ms windows
+            // 300ms buckets. The sample events are 100ms apart, so with the
+            // old 100ms bucket every event had its own key and nothing was
+            // ever deduplicated (6 in, 6 out).
+            CustomKeyExtractor::new(|event: &Event| (event.timestamp / 300).to_string()),
             std::time::Duration::from_secs(10), // 10 second TTL
             |event| event.clone(),
         )
@@ -149,7 +152,7 @@ async fn main() {
         println!(
             "    Timestamp: {}, Window: {}",
             event.timestamp,
-            event.timestamp / 100
+            event.timestamp / 300
         );
     }
 

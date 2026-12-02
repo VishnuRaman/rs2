@@ -6,6 +6,9 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use tokio::runtime::Runtime;
 
+/// Set by the release function so the example can assert the finalizer ran.
+static RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 // Acquire a resource - returns a path to the file
 async fn acquire_resource() -> PathBuf {
     println!("Resource acquired: data.txt");
@@ -14,6 +17,14 @@ async fn acquire_resource() -> PathBuf {
 
 // Release a resource with exit case information
 async fn release_resource(path: PathBuf, exit_case: ExitCase<String>) {
+    RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
+    // In-band `Err` items are data, not stream failure, so a stream that runs
+    // to exhaustion reports Completed even though it carried an error.
+    assert!(
+        matches!(exit_case, ExitCase::Completed),
+        "a stream that ran to exhaustion must report Completed, got {:?}",
+        exit_case
+    );
     println!(
         "Resource released: {} with exit case: {:?}",
         path.display(),
@@ -64,18 +75,16 @@ fn main() {
     rt.block_on(async {
         println!("Demonstrating bracket_case extension method for resource management");
 
-        // Create a stream of results
-        let stream = from_iter(vec![Ok::<String, String>("Initial value".to_string())]);
-
-        // Use bracket_case extension method to ensure resource is released
-        let result = stream
-            .bracket_case_rs2(
-                acquire_resource(),
-                |resource| use_resource(resource),
-                release_resource,
-            )
-            .collect::<Vec<_>>()
-            .await;
+        // bracket_case is a constructor: acquire, build the stream from the
+        // resource, release with the exit case. (Its old extension-method form
+        // silently discarded the stream it was called on, and is deprecated.)
+        let result = bracket_case(
+            acquire_resource(),
+            |resource| use_resource(resource),
+            release_resource,
+        )
+        .collect::<Vec<_>>()
+        .await;
 
         println!("\nResults:");
         for (i, res) in result.iter().enumerate() {
@@ -85,7 +94,11 @@ fn main() {
             }
         }
 
-        println!("\nNote: The resource is properly released regardless of errors in the stream");
+        assert!(
+        RELEASED.load(std::sync::atomic::Ordering::SeqCst),
+        "bracket_case must release the resource even when the stream carried an Err"
+    );
+    println!("\nNote: The resource is properly released regardless of errors in the stream");
     });
 
     // Clean up the sample file

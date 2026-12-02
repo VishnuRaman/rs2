@@ -102,9 +102,9 @@ fn main() {
         }
 
         // Close the queues to signal no more messages
-        high_priority_queue.close().await;
-        medium_priority_queue.close().await;
-        low_priority_queue.close().await;
+        high_priority_queue.close();
+        medium_priority_queue.close();
+        low_priority_queue.close();
 
         // Process messages from queues with priority
         let high_stream = high_priority_queue.dequeue();

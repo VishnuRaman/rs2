@@ -13,15 +13,6 @@ struct UserActivity {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct UserProfile {
-    total_actions: u64,
-    last_action: String,
-    average_duration: f64,
-    action_counts: HashMap<String, u64>,
-    last_seen: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 struct UserState {
     visit_count: u64,
     last_visit: u64,
@@ -30,7 +21,9 @@ struct UserState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EnrichedUser {
     id: String,
-    name: String,
+    /// The action that produced this record. Previously a `name` field that
+    /// was always left empty, which made every printed record look broken.
+    last_action: String,
     visit_count: u64,
     last_visit: u64,
     is_returning: bool,
@@ -53,6 +46,20 @@ async fn main() {
             action: "browse".to_string(),
             timestamp: 1020,
             duration: 120,
+        },
+        // Two more actions inside the same minute, so the rate limiter in
+        // example 3 (3 per minute) has something to limit.
+        UserActivity {
+            user_id: "alice".to_string(),
+            action: "view_item".to_string(),
+            timestamp: 1030,
+            duration: 10,
+        },
+        UserActivity {
+            user_id: "alice".to_string(),
+            action: "add_to_cart".to_string(),
+            timestamp: 1040,
+            duration: 12,
         },
         UserActivity {
             user_id: "alice".to_string(),
@@ -109,7 +116,7 @@ async fn main() {
 
                     EnrichedUser {
                         id: activity.user_id.clone(),
-                        name: String::new(),
+                        last_action: activity.action.clone(),
                         visit_count: state.visit_count,
                         last_visit: state.last_visit,
                         is_returning: state.visit_count > 1,
@@ -227,8 +234,8 @@ async fn main() {
                     ))
                 } else {
                     Ok(format!(
-                        "User: {} | Action: {} | Rate: {}/{} actions per minute",
-                        activity.user_id, activity.action, new_count, window_duration
+                        "User: {} | Action: {} | Rate: {}/3 actions per minute",
+                        activity.user_id, activity.action, new_count
                     ))
                 }
             })
@@ -262,8 +269,8 @@ async fn main() {
                 };
 
                 // Calculate average duration for this user
-                let current_avg = anomaly_data.get("avg_duration").unwrap_or(&0.0);
-                let count = anomaly_data.get("count").unwrap_or(&0.0);
+                let current_avg = *anomaly_data.get("avg_duration").unwrap_or(&0.0);
+                let count = *anomaly_data.get("count").unwrap_or(&0.0);
 
                 let new_count = count + 1.0;
                 let new_avg = (current_avg * count + activity.duration as f64) / new_count;
@@ -276,9 +283,12 @@ async fn main() {
                 let state_bytes = serde_json::to_vec(&anomaly_data).unwrap();
                 state_access.set(&state_bytes).await.unwrap();
 
-                // Detect anomalies (duration > 2x average)
-                let threshold = new_avg * 2.0;
-                let is_anomaly = activity.duration as f64 > threshold && new_count > 1.0;
+                // Detect anomalies: more than twice the user's average BEFORE
+                // this event. Comparing against an average that already
+                // includes the event can never fire on a user's second action
+                // (x > 2 * (a + x) / 2 is false for any positive a).
+                let threshold = current_avg * 2.0;
+                let is_anomaly = count >= 1.0 && activity.duration as f64 > threshold;
 
                 if is_anomaly {
                     Ok(format!(

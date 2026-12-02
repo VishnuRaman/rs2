@@ -23,15 +23,27 @@ fn main() {
             auto_commit_interval_ms: Some(5000),
             session_timeout_ms: Some(30000),
             message_timeout_ms: Some(30000),
+            key_field: None,
         };
 
-        // Check if the connector is healthy
-        let healthy = <KafkaConnector as StreamConnector<String>>::health_check(&connector)
-            .await
-            .unwrap();
-        if !healthy {
-            println!("Kafka connector is not healthy!");
-            return;
+        // `health_check` reports an unreachable broker as `Ok(unhealthy)` with
+        // the reason attached; `Err` means the check could not run at all.
+        // Degrade cleanly on both rather than panicking on a machine with no
+        // Kafka running.
+        match <KafkaConnector as StreamConnector<String>>::health_check(&connector).await {
+            Ok(h) if h.healthy => {
+                println!("Broker answered in {:?}.", h.latency);
+            }
+            Ok(h) => {
+                println!("Kafka is not healthy: {}", h.message);
+                return;
+            }
+            Err(e) => {
+                println!("No Kafka broker reachable at localhost:9092 ({e}).");
+                println!("Start one, e.g.:");
+                println!("  docker run -p 9092:9092 apache/kafka:latest");
+                return;
+            }
         }
 
         // Create a stream from Kafka
@@ -63,6 +75,7 @@ fn main() {
             auto_commit_interval_ms: Some(5000),
             session_timeout_ms: Some(30000),
             message_timeout_ms: Some(30000),
+            key_field: None,
         };
 
         // Send to sink

@@ -1,5 +1,5 @@
 use futures::StreamExt;
-use rs2_stream::state::{CustomKeyExtractor, KeyExtractor, StateConfig, StatefulStreamExt};
+use rs2_stream::state::{StateError, CustomKeyExtractor, KeyExtractor, StateConfig, StatefulStreamExt};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio;
@@ -21,8 +21,8 @@ struct TestState {
 }
 
 impl KeyExtractor<TestData> for fn(&TestData) -> String {
-    fn extract_key(&self, item: &TestData) -> String {
-        self(item)
+    fn extract_key(&self, item: &TestData) -> Result<String, StateError> {
+        Ok(self(item))
     }
 }
 
@@ -78,61 +78,40 @@ async fn test_stateful_map_basic() {
         .map(|r| r.unwrap())
         .collect();
 
-    assert_eq!(results.len(), 2);
-    assert!(results
-        .iter()
-        .any(|r| r.contains("hello: count=10, total=10")));
-    assert!(results
-        .iter()
-        .any(|r| r.contains("world: count=20, total=20")));
+    assert_eq!(
+        results,
+        vec![
+            "hello: count=10, total=10".to_string(),
+            "world: count=20, total=20".to_string(),
+        ]
+    );
 }
 
 #[tokio::test]
 async fn test_stateful_filter() {
+    // The STATE decides: each key has a budget of one admission, so the
+    // second event for key 1 is dropped. The old predicate was
+    // `item.count >= 10` — stateless; it read and wrote state and then
+    // ignored it, so a filter with no state at all passed identically.
     let config = StateConfig::new();
     let key_extractor: fn(&TestData) -> String = |data| data.id.to_string();
     let data = vec![
-        TestData {
-            id: 1,
-            value: "small".to_string(),
-            count: 5,
-            is_new_session: None,
-        },
-        TestData {
-            id: 2,
-            value: "large".to_string(),
-            count: 15,
-            is_new_session: None,
-        },
-        TestData {
-            id: 3,
-            value: "medium".to_string(),
-            count: 10,
-            is_new_session: None,
-        },
+        TestData { id: 1, value: "first_k1".to_string(), count: 5, is_new_session: None },
+        TestData { id: 2, value: "first_k2".to_string(), count: 15, is_new_session: None },
+        TestData { id: 1, value: "second_k1".to_string(), count: 25, is_new_session: None },
     ];
     let stream = futures::stream::iter(data);
     let result_stream = stream.stateful_filter_rs2(config, key_extractor, |item, state_access| {
         let item = item.clone();
         let state_access = state_access.clone();
         Box::pin(async move {
-            let state_bytes = state_access.get().await.unwrap_or(Vec::new());
-            let mut state: TestState = if state_bytes.is_empty() {
-                TestState {
-                    total_count: 0,
-                    last_value: String::new(),
-                }
+            let seen: bool = state_access.get_as().await?.unwrap_or(false);
+            if seen {
+                Ok(false)
             } else {
-                serde_json::from_slice(&state_bytes).unwrap()
-            };
-
-            state.total_count += item.count;
-            state.last_value = item.value.clone();
-
-            let state_bytes = serde_json::to_vec(&state).unwrap();
-            state_access.set(&state_bytes).await.unwrap();
-
-            Ok(item.count >= 10)
+                state_access.set_as(&true).await?;
+                Ok(true)
+            }
         })
     });
 
@@ -143,9 +122,12 @@ async fn test_stateful_filter() {
         .map(|r| r.unwrap())
         .collect();
 
-    assert_eq!(results.len(), 2);
-    assert_eq!(results[0].value, "large");
-    assert_eq!(results[1].value, "medium");
+    let values: Vec<&str> = results.iter().map(|d| d.value.as_str()).collect();
+    assert_eq!(
+        values,
+        vec!["first_k1", "first_k2"],
+        "the second event for key 1 must be dropped BY THE STATE"
+    );
 }
 
 #[tokio::test]
@@ -174,7 +156,7 @@ async fn test_stateful_fold() {
     ];
     let stream = futures::stream::iter(data);
     let result_stream =
-        stream.stateful_fold_rs2(config, key_extractor, 0u64, |acc, item, _state_access| {
+        stream.stateful_fold_rs2(config, key_extractor, 0u64, |acc, item| {
             Box::pin(async move { Ok(acc + item.count as u64) })
         });
     let results: Vec<u64> = result_stream
@@ -260,133 +242,51 @@ async fn test_stateful_window() {
 
 #[tokio::test]
 async fn test_stateful_join() {
+    // Keys pair 1:1, so the output is exactly two pairs. Lefts are buffered
+    // first behind a sleep barrier, making order deterministic too. (The old
+    // version interleaved with yield_now and hedged: "at least 2", contains
+    // flags, "all results should contain left and right".)
     let config = StateConfig::new();
     let key_extractor: fn(&TestData) -> String = |data| data.id.to_string();
-    let other_key_extractor: fn(&TestData) -> String = |data| data.id.to_string();
 
-    let left_data = vec![
-        TestData {
-            id: 1,
-            value: "left1".to_string(),
-            count: 10,
-            is_new_session: None,
-        },
-        TestData {
-            id: 2,
-            value: "left2".to_string(),
-            count: 20,
-            is_new_session: None,
-        },
+    let lefts = vec![
+        TestData { id: 1, value: "left1".to_string(), count: 10, is_new_session: None },
+        TestData { id: 2, value: "left2".to_string(), count: 20, is_new_session: None },
     ];
-    let right_data = vec![
-        TestData {
-            id: 1,
-            value: "right1".to_string(),
-            count: 30,
-            is_new_session: None,
-        },
-        TestData {
-            id: 2,
-            value: "right2".to_string(),
-            count: 40,
-            is_new_session: None,
-        },
-    ];
-
-    // Create interleaved streams to ensure deterministic behavior
-    let (left_tx, left_rx) = mpsc::unbounded_channel();
-    let (right_tx, right_rx) = mpsc::unbounded_channel();
-
-    // Spawn a task to send items in an interleaved manner
+    let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let max_len = left_data.len().max(right_data.len());
-        for i in 0..max_len {
-            if i < left_data.len() {
-                left_tx.send(left_data[i].clone()).unwrap();
-            }
-            if i < right_data.len() {
-                right_tx.send(right_data[i].clone()).unwrap();
-            }
-            // Small yield to allow polling
-            tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        for r in [
+            TestData { id: 1, value: "right1".to_string(), count: 30, is_new_session: None },
+            TestData { id: 2, value: "right2".to_string(), count: 40, is_new_session: None },
+        ] {
+            tx.send(r).unwrap();
         }
     });
+    let right_stream = wrappers::UnboundedReceiverStream::new(rx);
 
-    let left_stream = wrappers::UnboundedReceiverStream::new(left_rx);
-    let right_stream = wrappers::UnboundedReceiverStream::new(right_rx);
-
-    let result_stream = left_stream.stateful_join_rs2(
-        Box::pin(right_stream),
-        config,
-        key_extractor,
-        other_key_extractor,
-        Duration::from_secs(10), // Longer window for deterministic results
-        |left, right, state_access| {
-            let fut = async move {
-                let state_bytes = state_access.get().await.unwrap_or(Vec::new());
-                let mut state: TestState = if state_bytes.is_empty() {
-                    TestState {
-                        total_count: 0,
-                        last_value: String::new(),
-                    }
-                } else {
-                    serde_json::from_slice(&state_bytes).unwrap()
-                };
-
-                state.total_count += left.count + right.count;
-                state.last_value = format!("{}+{}", left.value, right.value);
-
-                let state_bytes = serde_json::to_vec(&state).unwrap();
-                state_access.set(&state_bytes).await.unwrap();
-
-                Ok(format!("{} + {}", left.value, right.value))
-            };
-            Box::pin(fut)
-        },
-    );
-
-    let results: Vec<String> = result_stream
+    let results: Vec<String> = futures::stream::iter(lefts)
+        .stateful_join_rs2(
+            Box::pin(right_stream),
+            config,
+            key_extractor,
+            key_extractor,
+            Duration::from_secs(10),
+            |left: TestData, right: TestData, _state| {
+                Box::pin(async move { Ok(format!("{} + {}", left.value, right.value)) })
+            },
+        )
         .collect::<Vec<_>>()
         .await
         .into_iter()
         .map(|r| r.unwrap())
         .collect();
 
-    println!("[JOIN_BASIC_DEBUG] Results: {:?}", results);
-
-    // With interleaved streams, we should get consistent results
-    assert!(!results.is_empty(), "Expected at least one join result");
-    assert!(
-        results.len() >= 2,
-        "Expected at least 2 join results, got {}",
-        results.len()
+    assert_eq!(
+        results,
+        vec!["left1 + right1".to_string(), "left2 + right2".to_string()],
+        "keys pair exactly once each, in right-arrival order"
     );
-
-    // Check that we get the expected join results
-    let mut found_left1_right1 = false;
-    let mut found_left2_right2 = false;
-
-    for result in &results {
-        if result.contains("left1 + right1") {
-            found_left1_right1 = true;
-        }
-        if result.contains("left2 + right2") {
-            found_left2_right2 = true;
-        }
-    }
-
-    // We should have at least these specific joins
-    assert!(found_left1_right1, "Expected 'left1 + right1' join result");
-    assert!(found_left2_right2, "Expected 'left2 + right2' join result");
-
-    // All results should contain both left and right items
-    for result in &results {
-        assert!(
-            result.contains("left") && result.contains("right"),
-            "All join results should contain both left and right items: {}",
-            result
-        );
-    }
 }
 
 #[tokio::test]
@@ -589,7 +489,7 @@ async fn test_stateful_operations_with_multiple_keys() {
 
     let stream = futures::stream::iter(data);
     let result_stream =
-        stream.stateful_fold_rs2(config, key_extractor, 0u64, |acc, item, _state_access| {
+        stream.stateful_fold_rs2(config, key_extractor, 0u64, |acc, item| {
             Box::pin(async move { Ok(acc + item.count as u64) })
         });
 
@@ -666,34 +566,43 @@ async fn test_stateful_operations_with_large_data() {
 
 #[tokio::test]
 async fn test_stateful_operations_error_handling() {
+    // A failing KeyExtractor surfaces as an in-band Err and the stream
+    // CONTINUES — the tier-1 change that turned sentinel keys into real
+    // errors. The old version of this test contained no error at all: its
+    // closure ignored the state result and returned Ok, covering nothing.
+    struct PickyExtractor;
+    impl KeyExtractor<TestData> for PickyExtractor {
+        fn extract_key(&self, item: &TestData) -> Result<String, StateError> {
+            if item.value == "unkeyable" {
+                Err(StateError::Validation("no key for this event".to_string()))
+            } else {
+                Ok(item.id.to_string())
+            }
+        }
+    }
+
     let config = StateConfig::new();
-    let key_extractor: fn(&TestData) -> String = |data| data.id.to_string();
-    let data = vec![TestData {
-        id: 1,
-        value: "test".to_string(),
-        count: 10,
-        is_new_session: None,
-    }];
+    let data = vec![
+        TestData { id: 1, value: "ok1".to_string(), count: 10, is_new_session: None },
+        TestData { id: 1, value: "unkeyable".to_string(), count: 99, is_new_session: None },
+        TestData { id: 1, value: "ok2".to_string(), count: 20, is_new_session: None },
+    ];
 
-    let stream = futures::stream::iter(data);
-    let result_stream = stream.stateful_map_rs2(config, key_extractor, |item, state_access| {
-        let fut = async move {
-            // Simulate state access error
-            let _state_bytes = state_access.get().await;
-            // Continue processing even if state access fails
-            Ok(format!("{}: processed", item.value))
-        };
-        Box::pin(fut)
-    });
-
-    let results: Vec<String> = result_stream
+    let results: Vec<Result<u64, StateError>> = futures::stream::iter(data)
+        .stateful_fold_rs2(config, PickyExtractor, 0u64, |acc, item| {
+            Box::pin(async move { Ok(acc + item.count as u64) })
+        })
         .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .map(|r| r.unwrap())
-        .collect();
-    assert_eq!(results.len(), 1);
-    assert!(results[0].contains("test: processed"));
+        .await;
+
+    assert_eq!(results.len(), 3, "the extractor error must not end the stream");
+    assert_eq!(*results[0].as_ref().unwrap(), 10);
+    assert!(results[1].is_err(), "the unkeyable event must surface as Err");
+    assert_eq!(
+        *results[2].as_ref().unwrap(),
+        30,
+        "the key's state must be untouched by the failed event (10 + 20)"
+    );
 }
 
 #[tokio::test]
@@ -723,7 +632,7 @@ async fn test_stateful_operations_concurrent_access() {
 
     let stream = futures::stream::iter(data);
     let result_stream =
-        stream.stateful_reduce_rs2(config, key_extractor, 0u64, |acc, item, _state_access| {
+        stream.stateful_reduce_rs2(config, key_extractor, 0u64, |acc, item| {
             Box::pin(async move { Ok(acc + item.count as u64) })
         });
 

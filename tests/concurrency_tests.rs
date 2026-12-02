@@ -1,1312 +1,592 @@
 use futures::future::join_all;
 use futures_util::stream::StreamExt;
-use quickcheck::TestResult;
 use rand::{thread_rng, Rng};
 use rs2_stream::error::StreamResult;
 use rs2_stream::rs2::*;
-use serial_test::serial;
+use rs2_stream::rs2_stream_ext::RS2StreamExt;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::AtomicBool;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::time::{sleep, timeout};
 
-/// Test 1: Multiple consumers reading from the same stream safely
+// ---------------------------------------------------------------------------
+// The ordered contract: par_eval_map_rs2 preserves source order
+// ---------------------------------------------------------------------------
+
 #[tokio::test]
-#[serial]
-async fn test_multiple_consumers_same_stream() {
-    println!("🚀 Starting multiple consumers test");
+async fn par_eval_map_preserves_order_under_skewed_delays() {
+    // Earlier items sleep LONGER than later ones, so under any
+    // completion-order implementation the tail overtakes the head. The
+    // previous version of this file never asserted order at all — every
+    // comparison sorted both sides first ("parallel might be out of order"),
+    // which is exactly backwards for the ordered variant: par_eval_map's
+    // historical bug WAS reordering, and 1300 lines of tests could not see it.
+    const N: u64 = 40;
+    let out: Vec<u64> = from_iter(0..N)
+        .par_eval_map_rs2(8, |x| async move {
+            // 0 sleeps 40ms, 39 sleeps 1ms.
+            sleep(Duration::from_millis(N - x)).await;
+            x * 2
+        })
+        .collect()
+        .await;
 
-    // Create a shared stream source with a decent number of items
-    let item_count = 1000;
-    let source_data: Vec<usize> = (0..item_count).collect();
-
-    // Create a shared stream that will be consumed by multiple consumers
-    let shared_stream = Arc::new(Mutex::new(from_iter(source_data.clone())));
-
-    // Create a counter to track how many items were processed in total
-    let processed_count = Arc::new(AtomicUsize::new(0));
-
-    // Create multiple consumers (tasks) that will read from the same stream
-    let consumer_count = 5;
-    let mut consumer_handles = Vec::new();
-
-    for consumer_id in 0..consumer_count {
-        let shared_stream_clone = shared_stream.clone();
-        let processed_count_clone = processed_count.clone();
-
-        // Spawn a task for each consumer
-        let handle = tokio::spawn(async move {
-            let mut local_count = 0;
-            let mut received_items = Vec::new();
-
-            // Take a lock on the shared stream and consume some items
-            let mut stream = shared_stream_clone.lock().await;
-
-            // Each consumer tries to take a portion of the stream
-            let target_items = item_count / consumer_count;
-
-            for _ in 0..target_items {
-                if let Some(item) = stream.next().await {
-                    local_count += 1;
-                    received_items.push(item);
-
-                    // Simulate some processing time with random delays
-                    if thread_rng().gen_bool(0.1) {
-                        sleep(Duration::from_millis(1)).await;
-                    }
-                } else {
-                    break; // No more items in the stream
-                }
-            }
-
-            // Update the global counter
-            processed_count_clone.fetch_add(local_count, Ordering::SeqCst);
-
-            println!("Consumer {} processed {} items", consumer_id, local_count);
-            received_items
-        });
-
-        consumer_handles.push(handle);
-    }
-
-    // Wait for all consumers to finish
-    let all_received: Vec<Vec<usize>> = join_all(consumer_handles)
-        .await
-        .into_iter()
-        .map(|r| r.unwrap())
-        .collect();
-
-    // Verify that all items were processed exactly once
-    let total_processed = processed_count.load(Ordering::SeqCst);
-    println!("Total processed: {}", total_processed);
-
-    // Verify no items were processed more than once
-    let mut all_items = HashSet::new();
-    for items in all_received.iter() {
-        for &item in items {
-            assert!(
-                all_items.insert(item),
-                "Item {} was processed more than once",
-                item
-            );
-        }
-    }
-
-    // Verify that we processed the expected number of items
-    assert_eq!(
-        all_items.len(),
-        total_processed,
-        "Number of unique items should match total processed count"
-    );
-
-    // It's okay if we didn't process all items, as long as each item was processed at most once
-    assert!(
-        total_processed <= item_count,
-        "Total processed should not exceed the source data size"
-    );
-
-    println!("✅ Multiple consumers test passed");
+    let expected: Vec<u64> = (0..N).map(|x| x * 2).collect();
+    assert_eq!(out, expected, "ordered variant must emit in source order");
 }
 
-/// Test 2: Concurrent stream transformations don't cause data races
 #[tokio::test]
-async fn test_concurrent_stream_transformations() {
-    println!("🚀 Starting concurrent stream transformations test");
+async fn par_eval_map_runs_futures_concurrently() {
+    // Real parallelism, measured two ways at once: a semaphore-style gauge of
+    // in-flight futures, and a wall-clock bound no sequential run can meet.
+    let concurrency = 10usize;
+    let n = 40usize;
+    let per_item = Duration::from_millis(25);
 
-    // Create a stream with a decent number of items
-    let item_count = 1000;
-    let source_data: Vec<usize> = (0..item_count).collect();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
 
-    // Create a shared counter to detect potential race conditions
-    let counter = Arc::new(AtomicUsize::new(0));
-
-    // Create a stream with multiple transformations that will run concurrently
-    let stream = from_iter(source_data)
-        // First transformation: multiply by 2
-        .map_rs2(|x| x * 2)
-        // Second transformation: add 1 and update counter
-        .map_rs2({
-            let counter = counter.clone();
+    let start = Instant::now();
+    let out: Vec<usize> = from_iter(0..n)
+        .par_eval_map_rs2(concurrency, {
+            let in_flight = Arc::clone(&in_flight);
+            let peak = Arc::clone(&peak);
             move |x| {
-                counter.fetch_add(1, Ordering::SeqCst);
-                x + 1
+                let in_flight = Arc::clone(&in_flight);
+                let peak = Arc::clone(&peak);
+                async move {
+                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    sleep(per_item).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    x
+                }
             }
         })
-        // Third transformation: parallel processing with high concurrency
-        .par_eval_map_rs2(10, {
-            let counter = counter.clone();
+        .collect()
+        .await;
+    let elapsed = start.elapsed();
+
+    assert_eq!(out, (0..n).collect::<Vec<_>>());
+
+    let peak = peak.load(Ordering::SeqCst);
+    assert!(
+        peak > 1,
+        "no two futures were ever in flight together — this ran sequentially"
+    );
+    assert!(
+        peak <= concurrency,
+        "{} futures in flight exceeds the concurrency limit of {}",
+        peak,
+        concurrency
+    );
+
+    // Sequential is 40 * 25ms = 1s. Ten-way concurrency needs ~100ms; even a
+    // heavily loaded machine has no business taking 7x that.
+    assert!(
+        elapsed < Duration::from_millis(700),
+        "40 x 25ms at concurrency 10 took {:?} — not concurrent",
+        elapsed
+    );
+}
+
+#[tokio::test]
+async fn par_eval_map_respects_a_semaphore_bounded_resource() {
+    // The classic connection-pool shape: 20-way stream concurrency contending
+    // for 5 permits. The pool must saturate (proving the stream really runs
+    // that wide) and never over-admit.
+    let max_connections = 5;
+    let pool = Arc::new(Semaphore::new(max_connections));
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+
+    let n = 100usize;
+    let out: Vec<usize> = from_iter(0..n)
+        .par_eval_map_rs2(20, {
+            let pool = Arc::clone(&pool);
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
             move |x| {
-                let counter = counter.clone();
-                let sleep_duration = Duration::from_millis(thread_rng().gen_range(1..5));
+                let pool = Arc::clone(&pool);
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                let work = Duration::from_millis(thread_rng().gen_range(5..15));
                 async move {
-                    // Simulate some async work
-                    sleep(sleep_duration).await;
-                    counter.fetch_add(1, Ordering::SeqCst);
+                    let _permit = pool.acquire().await.unwrap();
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    sleep(work).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
                     x * 3
                 }
             }
         })
-        // Fourth transformation: another map
-        .map_rs2({
-            let counter = counter.clone();
-            move |x| {
-                counter.fetch_add(1, Ordering::SeqCst);
-                if x >= 5 {
-                    x - 5
-                } else {
-                    x
-                }
-            }
-        });
+        .collect()
+        .await;
 
-    // Collect the results
-    let results: Vec<usize> = stream.collect().await;
+    // Order survives the contention as well.
+    assert_eq!(out, (0..n).map(|x| x * 3).collect::<Vec<_>>());
 
-    // Verify the results
-    assert_eq!(results.len(), item_count, "Should have processed all items");
-
-    // Verify the counter was updated correctly (3 times per item)
+    let peak = peak.load(Ordering::SeqCst);
+    assert!(peak <= max_connections, "pool over-admitted: {}", peak);
     assert_eq!(
-        counter.load(Ordering::SeqCst),
-        item_count * 3,
-        "Counter should be updated exactly 3 times per item"
+        peak, max_connections,
+        "100 items at 20-way concurrency must saturate a 5-permit pool"
     );
-
-    // Verify the transformation logic was applied correctly for a sample item
-    // Original: 42 -> *2 -> 84 -> +1 -> 85 -> *3 -> 255 -> -5 -> 250
-    let sample_input = 42;
-    let expected_output = ((sample_input * 2) + 1) * 3 - 5;
-    assert!(
-        results.contains(&expected_output),
-        "Results should contain the correctly transformed sample value"
-    );
-
-    println!("✅ Concurrent stream transformations test passed");
 }
 
-/// Test 3: Parallel processing with par_eval_map_rs2 maintains thread safety
 #[tokio::test]
-async fn test_parallel_processing_with_par_eval_map() {
-    println!("🚀 Starting parallel processing test");
+async fn par_eval_map_parallel_equals_sequential() {
+    // Same values, same order — not "same multiset". The old property test
+    // sorted both sides before comparing, so it held even while par_eval_map
+    // reordered. Shuffled input so order isn't accidentally equal to sorted.
+    for size in [1usize, 10, 100, 500] {
+        let mut input: Vec<usize> = (0..size).collect();
+        for i in (1..input.len()).rev() {
+            input.swap(i, thread_rng().gen_range(0..=i));
+        }
 
-    // Create a stream with a decent number of items
-    let item_count = 1000;
-    let source_data: Vec<usize> = (0..item_count).collect();
-
-    // Create a shared state that will be accessed by multiple tasks
-    let shared_state = Arc::new(Mutex::new(HashSet::new()));
-
-    // Create a stream with parallel processing
-    let stream = from_iter(source_data.clone()).par_eval_map_rs2(20, {
-        let shared_state = shared_state.clone();
-        move |x| {
-            let shared_state = shared_state.clone();
-            let sleep_duration = Duration::from_millis(thread_rng().gen_range(1..10));
-            async move {
-                // Simulate some async work with random duration
-                sleep(sleep_duration).await;
-
-                // Access shared state safely
-                let mut state = shared_state.lock().await;
-                state.insert(x);
-
-                // Return the processed item
+        let sequential: Vec<usize> = from_iter(input.clone()).map_rs2(|x| x * 2).collect().await;
+        let parallel: Vec<usize> = from_iter(input)
+            // Each future takes a different number of polls to finish. With
+            // futures that are ready on the first poll (as this test had)
+            // nothing can complete out of order, so an implementation that
+            // emitted in completion order passed just the same.
+            .par_eval_map_rs2(4, |x| async move {
+                for _ in 0..(x % 5) {
+                    tokio::task::yield_now().await;
+                }
                 x * 2
-            }
-        }
-    });
-
-    // Collect the results
-    let results: Vec<usize> = stream.collect().await;
-
-    // Verify the results
-    assert_eq!(results.len(), item_count, "Should have processed all items");
-
-    // Verify that all items were processed in the shared state
-    let processed_items = shared_state.lock().await;
-    assert_eq!(
-        processed_items.len(),
-        item_count,
-        "All items should have been processed in the shared state"
-    );
-
-    // Verify that the results are correctly transformed
-    for (i, &result) in results.iter().enumerate() {
-        assert!(
-            source_data.contains(&(result / 2)),
-            "Result {} should be a transformation of a source item",
-            result
-        );
-    }
-
-    println!("✅ Parallel processing test passed");
-}
-
-/// Test 4: Shared resource access under concurrent load
-#[tokio::test]
-async fn test_shared_resource_access() {
-    println!("🚀 Starting shared resource access test");
-
-    // Create a simulated connection pool with limited connections
-    let max_connections = 5;
-    let connection_pool = Arc::new(Semaphore::new(max_connections));
-
-    // Create a counter to track maximum concurrent connections
-    let concurrent_connections = Arc::new(AtomicUsize::new(0));
-    let max_concurrent = Arc::new(AtomicUsize::new(0));
-
-    // Create a stream with a large number of items to process
-    let item_count = 100;
-    let source_data: Vec<usize> = (0..item_count).collect();
-
-    // Process the stream with high concurrency, but limited by the connection pool
-    let stream = from_iter(source_data).par_eval_map_rs2(20, {
-        let connection_pool = connection_pool.clone();
-        let concurrent_connections = concurrent_connections.clone();
-        let max_concurrent = max_concurrent.clone();
-
-        move |x| {
-            let connection_pool = connection_pool.clone();
-            let concurrent_connections = concurrent_connections.clone();
-            let max_concurrent = max_concurrent.clone();
-            let sleep_duration = Duration::from_millis(thread_rng().gen_range(10..50));
-
-            async move {
-                // Acquire a connection from the pool
-                let permit = connection_pool.acquire().await.unwrap();
-
-                // Update concurrent connection count
-                let current = concurrent_connections.fetch_add(1, Ordering::SeqCst) + 1;
-                let mut max = max_concurrent.load(Ordering::SeqCst);
-                while current > max {
-                    match max_concurrent.compare_exchange(
-                        max,
-                        current,
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                    ) {
-                        Ok(_) => break,
-                        Err(x) => max = x,
-                    }
-                }
-
-                // Simulate some work with the connection
-                sleep(sleep_duration).await;
-
-                // Process the item
-                let result = x * 3;
-
-                // Release the connection (decrement count)
-                concurrent_connections.fetch_sub(1, Ordering::SeqCst);
-
-                // Permit is automatically dropped here, returning the connection to the pool
-
-                result
-            }
-        }
-    });
-
-    // Collect the results
-    let results: Vec<usize> = stream.collect().await;
-
-    // Verify the results
-    assert_eq!(results.len(), item_count, "Should have processed all items");
-
-    // Verify that we never exceeded the maximum number of connections
-    let max_used = max_concurrent.load(Ordering::SeqCst);
-    println!(
-        "Maximum concurrent connections used: {}/{}",
-        max_used, max_connections
-    );
-    assert!(
-        max_used <= max_connections,
-        "Should never exceed the maximum number of connections"
-    );
-
-    // In a high-concurrency test, we should have used all available connections
-    assert_eq!(
-        max_used, max_connections,
-        "Should have used all available connections"
-    );
-
-    println!("✅ Shared resource access test passed");
-}
-
-/// Test 5: Deadlock prevention in complex stream pipelines
-#[tokio::test]
-async fn test_deadlock_prevention() {
-    println!("🚀 Starting deadlock prevention test");
-
-    // Create two resources that need to be acquired in sequence
-    let resource_a = Arc::new(Mutex::new(()));
-    let resource_b = Arc::new(Mutex::new(()));
-
-    // Create a flag to detect if we completed successfully
-    let completed = Arc::new(AtomicBool::new(false));
-
-    // Create a stream with a complex pipeline that could potentially deadlock
-    let item_count = 50;
-    let source_data: Vec<usize> = (0..item_count).collect();
-
-    // Process the stream with a pipeline that acquires resources in a specific order
-    let stream = from_iter(source_data)
-        .par_eval_map_rs2(10, {
-            let resource_a = resource_a.clone();
-            let resource_b = resource_b.clone();
-
-            move |x| {
-                let resource_a = resource_a.clone();
-                let resource_b = resource_b.clone();
-
-                async move {
-                    // Acquire resource A
-                    let _lock_a = resource_a.lock().await;
-
-                    // Simulate some work
-                    sleep(Duration::from_millis(5)).await;
-
-                    // Acquire resource B while holding A
-                    let _lock_b = resource_b.lock().await;
-
-                    // Simulate more work
-                    sleep(Duration::from_millis(5)).await;
-
-                    // Process the item
-                    x * 2
-                }
-            }
-        })
-        .par_eval_map_rs2(10, {
-            let resource_a = resource_a.clone();
-            let resource_b = resource_b.clone();
-
-            move |x| {
-                let resource_a = resource_a.clone();
-                let resource_b = resource_b.clone();
-
-                async move {
-                    // To avoid deadlocks, always acquire resources in the same order (A then B)
-                    // This is a good practice to prevent deadlocks
-
-                    // Acquire resource A
-                    let _lock_a = resource_a.lock().await;
-
-                    // Simulate some work
-                    sleep(Duration::from_millis(5)).await;
-
-                    // Acquire resource B while holding A
-                    let _lock_b = resource_b.lock().await;
-
-                    // Simulate more work
-                    sleep(Duration::from_millis(5)).await;
-
-                    // Process the item
-                    x + 1
-                }
-            }
-        });
-
-    // Use a timeout to detect potential deadlocks
-    let timeout_duration = Duration::from_secs(10);
-    let results = match timeout(timeout_duration, stream.collect::<Vec<_>>()).await {
-        Ok(results) => {
-            completed.store(true, Ordering::SeqCst);
-            results
-        }
-        Err(_) => {
-            panic!(
-                "Deadlock detected: test timed out after {:?}",
-                timeout_duration
-            );
-        }
-    };
-
-    // Verify the results
-    assert_eq!(results.len(), item_count, "Should have processed all items");
-    assert!(
-        completed.load(Ordering::SeqCst),
-        "Test should have completed successfully"
-    );
-
-    println!("✅ Deadlock prevention test passed");
-}
-
-/// Test 6: Race condition detection in stream state management
-#[tokio::test]
-async fn test_race_condition_detection() {
-    println!("🚀 Starting race condition detection test");
-
-    // Create a shared counter that will be updated by multiple tasks
-    let counter = Arc::new(AtomicUsize::new(0));
-
-    // Create a stream with a decent number of items
-    let item_count = 1000;
-    let source_data: Vec<usize> = (0..item_count).collect();
-
-    // Process the stream with high concurrency to try to trigger race conditions
-    let stream = from_iter(source_data.clone()).par_eval_map_unordered_rs2(20, {
-        let counter = counter.clone();
-        move |x| {
-            let counter = counter.clone();
-            let sleep_duration = Duration::from_millis(thread_rng().gen_range(1..5));
-
-            async move {
-                // Simulate some async work
-                sleep(sleep_duration).await;
-
-                // Update the counter safely using atomic operations
-                counter.fetch_add(1, Ordering::SeqCst);
-
-                // Return the processed item
-                x
-            }
-        }
-    });
-
-    // Collect the results
-    let results: Vec<usize> = stream.collect().await;
-
-    // Verify the results
-    assert_eq!(results.len(), item_count, "Should have processed all items");
-
-    // Verify that the counter was updated correctly
-    assert_eq!(
-        counter.load(Ordering::SeqCst),
-        item_count,
-        "Counter should equal the number of processed items"
-    );
-
-    // Now test with a more complex scenario involving a shared HashMap
-    println!("Testing with shared HashMap...");
-
-    // Create a shared HashMap that will be updated by multiple tasks
-    let shared_map = Arc::new(Mutex::new(HashMap::new()));
-
-    // Process the stream again with a different transformation
-    let stream = from_iter(source_data).par_eval_map_rs2(20, {
-        let shared_map = shared_map.clone();
-        move |x| {
-            let shared_map = shared_map.clone();
-            let sleep_duration = Duration::from_millis(thread_rng().gen_range(1..5));
-
-            async move {
-                // Simulate some async work
-                sleep(sleep_duration).await;
-
-                // Update the shared map safely using a mutex
-                let mut map = shared_map.lock().await;
-                map.insert(x, x * 2);
-
-                // Return the processed item
-                x
-            }
-        }
-    });
-
-    // Collect the results
-    let results: Vec<usize> = stream.collect().await;
-
-    // Verify the results
-    assert_eq!(results.len(), item_count, "Should have processed all items");
-
-    // Verify that the shared map was updated correctly
-    let map = shared_map.lock().await;
-    assert_eq!(
-        map.len(),
-        item_count,
-        "Map should contain all processed items"
-    );
-
-    // Verify some sample entries
-    for i in 0..10 {
-        assert_eq!(
-            map.get(&i),
-            Some(&(i * 2)),
-            "Map should contain correct values"
-        );
-    }
-
-    println!("✅ Race condition detection test passed");
-}
-
-// Property-based test for parallel processing
-#[tokio::test]
-async fn property_based_parallel_processing() {
-    // Define a property: parallel processing should give the same results as sequential
-    async fn test_parallel_vs_sequential(input: Vec<usize>) -> TestResult {
-        if input.is_empty() || input.len() > 1000 {
-            return TestResult::discard(); // Skip empty or very large inputs
-        }
-
-        // Process sequentially
-        let sequential_results: Vec<usize> =
-            from_iter(input.clone()).map_rs2(|x| x * 2).collect().await;
-
-        // Process in parallel
-        let parallel_results: Vec<usize> = from_iter(input.clone())
-            .par_eval_map_rs2(4, |x| async move { x * 2 })
+            })
             .collect()
             .await;
 
-        // Results should be the same length
-        if sequential_results.len() != parallel_results.len() {
-            return TestResult::failed();
-        }
-
-        // Sort both results for comparison (parallel might be out of order)
-        let mut sorted_sequential = sequential_results.clone();
-        sorted_sequential.sort();
-
-        let mut sorted_parallel = parallel_results.clone();
-        sorted_parallel.sort();
-
-        // Results should contain the same elements
-        if sorted_sequential != sorted_parallel {
-            return TestResult::failed();
-        }
-
-        TestResult::passed()
-    }
-
-    // Run the property test with various inputs
-    for size in [10, 50, 100, 500] {
-        let input: Vec<usize> = (0..size).collect();
-        let result = test_parallel_vs_sequential(input).await;
-        // In quickcheck, we can't directly check the type of TestResult
-        // So we'll just assert that the test didn't fail
-        assert_ne!(
-            format!("{:?}", result),
-            format!("{:?}", TestResult::failed()),
-            "Property test failed for size {}",
+        assert_eq!(
+            parallel, sequential,
+            "size {}: parallel must equal sequential exactly, order included",
             size
         );
     }
-
-    println!("✅ Property-based parallel processing test passed");
 }
 
-// Stress test for concurrent operations
 #[tokio::test]
-async fn stress_test_concurrent_operations() {
-    println!("🚀 Starting stress test for concurrent operations");
+async fn par_eval_map_accepts_zero_concurrency() {
+    // Degenerate argument: clamps to 1 rather than panicking or hanging.
+    let out = timeout(
+        Duration::from_secs(5),
+        from_iter(0..10u64)
+            .par_eval_map_rs2(0, |x| async move { x })
+            .collect::<Vec<_>>(),
+    )
+    .await
+    .expect("concurrency 0 must not hang");
+    assert_eq!(out, (0..10).collect::<Vec<_>>());
+}
 
-    // Create a large stream for stress testing
-    let item_count = 10000;
-    let source_data: Vec<usize> = (0..item_count).collect();
+// ---------------------------------------------------------------------------
+// The unordered contract: par_eval_map_unordered_rs2 emits on completion
+// ---------------------------------------------------------------------------
 
-    // Create shared state
-    let counter = Arc::new(AtomicUsize::new(0));
-    let shared_map = Arc::new(Mutex::new(HashMap::new()));
-
-    // Process with high concurrency
-    let stream = from_iter(source_data).par_eval_map_rs2(50, {
-        let counter = counter.clone();
-        let shared_map = shared_map.clone();
-
-        move |x| {
-            let counter = counter.clone();
-            let shared_map = shared_map.clone();
-
-            async move {
-                // Update counter
-                counter.fetch_add(1, Ordering::SeqCst);
-
-                // Occasionally update shared map (to reduce contention)
-                if x % 10 == 0 {
-                    let mut map = shared_map.lock().await;
-                    map.insert(x, x);
-                }
-
-                x
-            }
+#[tokio::test]
+async fn par_eval_map_unordered_does_not_wait_for_a_slow_head() {
+    // Item 0 sleeps 500ms; everything else is instant. The ordered variant
+    // cannot emit anything until the head finishes; the unordered one must let
+    // the fast items past it. Deterministic given the 500ms margin.
+    let mut s = from_iter(0..10u64).par_eval_map_unordered_rs2(4, |x| async move {
+        if x == 0 {
+            sleep(Duration::from_millis(500)).await;
         }
+        x
     });
 
-    // Collect results with timeout
-    let timeout_duration = Duration::from_secs(30);
-    let results = match timeout(timeout_duration, stream.collect::<Vec<_>>()).await {
-        Ok(results) => results,
-        Err(_) => panic!("Stress test timed out after {:?}", timeout_duration),
-    };
-
-    // Verify results
-    assert_eq!(results.len(), item_count, "Should have processed all items");
-    assert_eq!(
-        counter.load(Ordering::SeqCst),
-        item_count,
-        "Counter should equal the number of processed items"
+    let first = s.next().await.expect("stream must produce items");
+    assert_ne!(
+        first, 0,
+        "first emission was the slow head — this is completion order's job to avoid"
     );
 
-    let map = shared_map.lock().await;
-    assert_eq!(
-        map.len(),
-        item_count / 10,
-        "Map should contain the expected number of items"
-    );
-
-    println!("✅ Stress test passed");
+    // Nothing is lost or duplicated.
+    let mut rest: Vec<u64> = s.collect().await;
+    rest.push(first);
+    rest.sort_unstable();
+    assert_eq!(rest, (0..10).collect::<Vec<_>>());
 }
 
-/// Test: Multiple tasks reading from the same stream
-/// This test verifies that multiple tasks can read from the same stream concurrently
-/// without interference, ensuring data integrity and proper synchronization.
 #[tokio::test]
-async fn test_multiple_tasks_same_stream() {
-    println!("🚀 Starting multiple tasks same stream test");
-
-    // Create a stream with a decent number of items
-    let item_count = 2000;
-    let source_data: Vec<usize> = (0..item_count).collect();
-
-    // Create a shared result collector
-    let results = Arc::new(Mutex::new(Vec::new()));
-
-    // Create multiple tasks that will read from the same stream
-    let task_count = 5;
-    let mut handles = Vec::new();
-
-    // Divide the data among tasks based on remainder when divided by task_count
-    for task_id in 0..task_count {
-        // Create a filtered stream for this task
-        let task_data: Vec<usize> = source_data
-            .iter()
-            .filter(|&&x| x % task_count == task_id)
-            .cloned()
-            .collect();
-
-        let task_stream = from_iter(task_data.clone());
-        let results = results.clone();
-
-        // Each task will process its own subset of the stream
-        let handle = tokio::spawn(async move {
-            let mut task_stream = task_stream;
-            let mut processed = 0;
-
-            // Process items from the stream
-            while let Some(item) = task_stream.next().await {
-                // Process the item
-                let processed_item = item * 2; // Simple transformation
-
-                // Store the result
-                let mut results_guard = results.lock().await;
-                results_guard.push(processed_item);
-
-                processed += 1;
-
-                // Simulate some processing time
-                if thread_rng().gen_bool(0.1) {
-                    sleep(Duration::from_millis(1)).await;
+async fn par_eval_map_unordered_delivers_everything_under_load() {
+    let n = 500usize;
+    let counter = Arc::new(AtomicUsize::new(0));
+    let out: Vec<usize> = from_iter(0..n)
+        .par_eval_map_unordered_rs2(20, {
+            let counter = Arc::clone(&counter);
+            move |x| {
+                let counter = Arc::clone(&counter);
+                let d = Duration::from_millis(thread_rng().gen_range(1..5));
+                async move {
+                    sleep(d).await;
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    x
                 }
             }
+        })
+        .collect()
+        .await;
 
-            println!("Task {} processed {} items", task_id, processed);
-            processed
-        });
+    assert_eq!(counter.load(Ordering::SeqCst), n);
+    let unique: HashSet<usize> = out.iter().copied().collect();
+    assert_eq!(unique.len(), n, "every item exactly once, any order");
+}
 
-        handles.push(handle);
+// ---------------------------------------------------------------------------
+// Shared state under concurrency
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn concurrent_side_effects_are_neither_lost_nor_duplicated() {
+    // One pass covering what four near-identical tests used to check: an
+    // atomic counter, a mutex map, and a mutex vec written from 20-way
+    // concurrent futures, then verified exactly — plus the order assertion
+    // none of them made.
+    let n = 500usize;
+    let counter = Arc::new(AtomicUsize::new(0));
+    let map = Arc::new(Mutex::new(HashMap::new()));
+    let vec = Arc::new(Mutex::new(Vec::new()));
+
+    let out: Vec<usize> = from_iter(0..n)
+        .par_eval_map_rs2(20, {
+            let counter = Arc::clone(&counter);
+            let map = Arc::clone(&map);
+            let vec = Arc::clone(&vec);
+            move |x| {
+                let counter = Arc::clone(&counter);
+                let map = Arc::clone(&map);
+                let vec = Arc::clone(&vec);
+                let d = Duration::from_millis(thread_rng().gen_range(1..5));
+                async move {
+                    sleep(d).await;
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    *map.lock().await.entry(x % 10).or_insert(0usize) += 1;
+                    vec.lock().await.push(x);
+                    x
+                }
+            }
+        })
+        .collect()
+        .await;
+
+    assert_eq!(out, (0..n).collect::<Vec<_>>(), "output order preserved");
+    assert_eq!(counter.load(Ordering::SeqCst), n);
+
+    let map = map.lock().await;
+    assert_eq!(map.values().sum::<usize>(), n);
+    for bucket in 0..10 {
+        assert_eq!(map.get(&bucket), Some(&(n / 10)), "bucket {}", bucket);
     }
 
-    // Wait for all tasks to complete
-    let task_processed: Vec<usize> = join_all(handles)
-        .await
-        .into_iter()
-        .map(|r| r.unwrap())
+    let mut side = vec.lock().await.clone();
+    side.sort_unstable();
+    assert_eq!(side, (0..n).collect::<Vec<_>>(), "side channel complete");
+}
+
+#[tokio::test]
+async fn stream_handles_move_across_tasks() {
+    // RS2Stream is Send: hand each spawned task its own stream and confirm
+    // exactly-once processing across the union. (The old "multiple consumers"
+    // test held one Mutex<Stream> across each consumer's whole loop, which
+    // serialised everything and mostly exercised tokio's Mutex.)
+    let n = 1000usize;
+    let tasks = 5usize;
+
+    let handles: Vec<_> = (0..tasks)
+        .map(|t| {
+            let data: Vec<usize> = (0..n).filter(|x| x % tasks == t).collect();
+            tokio::spawn(async move {
+                from_iter(data)
+                    .map_rs2(|x| x * 2)
+                    .collect::<Vec<usize>>()
+                    .await
+            })
+        })
         .collect();
 
-    // Verify that all tasks processed some items
-    for (i, &count) in task_processed.iter().enumerate() {
-        println!("Task {} processed {} items", i, count);
-        assert!(count > 0, "Task {} should have processed some items", i);
-    }
+    let mut all: Vec<usize> = join_all(handles)
+        .await
+        .into_iter()
+        .flat_map(|r| r.unwrap())
+        .collect();
+    all.sort_unstable();
 
-    // Verify that all items were processed exactly once
-    let results_guard = results.lock().await;
-    let total_processed = results_guard.len();
-
-    // Each item should be processed by exactly one task
-    assert_eq!(
-        total_processed, item_count,
-        "All items should have been processed exactly once"
-    );
-
-    // Verify the transformation was applied correctly
-    let mut expected_results: Vec<usize> = source_data.iter().map(|&x| x * 2).collect();
-    let mut actual_results = results_guard.clone();
-
-    // Sort both for comparison
-    expected_results.sort();
-    actual_results.sort();
-
-    assert_eq!(
-        actual_results, expected_results,
-        "Transformation should have been applied correctly to all items"
-    );
-
-    println!("✅ Multiple tasks same stream test passed");
+    assert_eq!(all, (0..n).map(|x| x * 2).collect::<Vec<_>>());
 }
 
-/// Test: Concurrent modifications to shared state
-/// This test verifies that multiple tasks can safely modify shared state concurrently
-/// without race conditions or data corruption.
 #[tokio::test]
-async fn test_concurrent_shared_state_modifications() {
-    println!("🚀 Starting concurrent shared state modifications test");
+async fn pipeline_with_cross_stage_locks_completes() {
+    // Two par_eval_map stages contending for the same pair of mutexes, both
+    // acquiring in the same A-then-B order. Must complete (10s watchdog), and
+    // because both stages are the ordered variant, exactly.
+    let a = Arc::new(Mutex::new(()));
+    let b = Arc::new(Mutex::new(()));
+    let n = 50usize;
 
-    // Create a stream with a decent number of items
-    let item_count = 1000;
-    let source_data: Vec<usize> = (0..item_count).collect();
-
-    // Create different types of shared state
-    let atomic_counter = Arc::new(AtomicUsize::new(0));
-    let mutex_map = Arc::new(Mutex::new(HashMap::new()));
-    let mutex_vec = Arc::new(Mutex::new(Vec::new()));
-
-    // Process the stream with high concurrency
-    let stream = from_iter(source_data.clone()).par_eval_map_rs2(20, {
-        let atomic_counter = atomic_counter.clone();
-        let mutex_map = mutex_map.clone();
-        let mutex_vec = mutex_vec.clone();
-
-        move |x| {
-            let atomic_counter = atomic_counter.clone();
-            let mutex_map = mutex_map.clone();
-            let mutex_vec = mutex_vec.clone();
-            let sleep_duration = Duration::from_millis(thread_rng().gen_range(1..5));
-
+    let stage = |a: Arc<Mutex<()>>, b: Arc<Mutex<()>>, f: fn(usize) -> usize| {
+        move |x: usize| {
+            let a = Arc::clone(&a);
+            let b = Arc::clone(&b);
             async move {
-                // Simulate some async work
-                sleep(sleep_duration).await;
-
-                // 1. Modify atomic counter (no lock needed)
-                atomic_counter.fetch_add(1, Ordering::SeqCst);
-
-                // 2. Modify mutex-protected map
-                {
-                    let mut map = mutex_map.lock().await;
-                    // Insert or update the value
-                    let entry = map.entry(x % 10).or_insert(0);
-                    *entry += 1;
-                }
-
-                // 3. Modify mutex-protected vector
-                {
-                    let mut vec = mutex_vec.lock().await;
-                    vec.push(x);
-                }
-
-                // Return the processed item
-                x
+                let _ga = a.lock().await;
+                sleep(Duration::from_millis(1)).await;
+                let _gb = b.lock().await;
+                f(x)
             }
         }
-    });
+    };
 
-    // Collect the results
-    let results: Vec<usize> = stream.collect().await;
+    let out = timeout(
+        Duration::from_secs(10),
+        from_iter(0..n)
+            .par_eval_map_rs2(10, stage(Arc::clone(&a), Arc::clone(&b), |x| x * 2))
+            .par_eval_map_rs2(10, stage(a, b, |x| x + 1))
+            .collect::<Vec<_>>(),
+    )
+    .await
+    .expect("deadlocked: same-order lock acquisition must not deadlock");
 
-    // Verify the results
-    assert_eq!(results.len(), item_count, "Should have processed all items");
-
-    // Verify atomic counter
-    assert_eq!(
-        atomic_counter.load(Ordering::SeqCst),
-        item_count,
-        "Atomic counter should equal the number of processed items"
-    );
-
-    // Verify mutex-protected map
-    let map = mutex_map.lock().await;
-    let map_sum: usize = map.values().sum();
-    assert_eq!(
-        map_sum, item_count,
-        "Sum of map values should equal the number of processed items"
-    );
-
-    // Verify mutex-protected vector
-    let vec = mutex_vec.lock().await;
-    assert_eq!(
-        vec.len(),
-        item_count,
-        "Vector length should equal the number of processed items"
-    );
-
-    // Verify that the vector contains all the original items (in any order)
-    let mut sorted_vec = vec.clone();
-    sorted_vec.sort();
-    let mut sorted_source = source_data.clone();
-    sorted_source.sort();
-    assert_eq!(
-        sorted_vec, sorted_source,
-        "Vector should contain all the original items"
-    );
-
-    println!("✅ Concurrent shared state modifications test passed");
+    assert_eq!(out, (0..n).map(|x| x * 2 + 1).collect::<Vec<_>>());
 }
 
-/// Test: Backpressure handling under concurrent load
-/// This test verifies that the stream can handle backpressure correctly under concurrent load,
-/// ensuring that fast producers don't overwhelm slow consumers.
+// ---------------------------------------------------------------------------
+// Backpressure under concurrent load
+// ---------------------------------------------------------------------------
+
 #[tokio::test]
 async fn test_backpressure_handling() {
-    println!("🚀 Starting backpressure handling test");
-
-    // Create a stream with a decent number of items
-    let item_count = 1000;
-    let source_data: Vec<usize> = (0..item_count).collect();
-
-    // Create a counter to track processed items
-    let processed_count = Arc::new(AtomicUsize::new(0));
-
-    // Create a stream with a slow consumer and apply backpressure
-    let buffer_size = 10; // Small buffer to trigger backpressure
-
-    // Create a stream with backpressure
-    let stream = from_iter(source_data.clone())
-        // Apply backpressure with a small buffer
+    // Block strategy ahead of a slow parallel consumer: everything arrives, in
+    // order — Block never drops and par_eval_map is the ordered variant, so
+    // sorting before comparing (as this test used to) would mask a reorder.
+    let n = 300usize;
+    let out: Vec<usize> = from_iter(0..n)
         .auto_backpressure_with_rs2(BackpressureConfig {
             strategy: BackpressureStrategy::Block,
-            buffer_size,
+            buffer_size: 10,
             low_watermark: Some(2),
             high_watermark: Some(8),
         })
-        // Process items slowly to create backpressure
-        .par_eval_map_rs2(5, {
-            let processed_count = processed_count.clone();
+        .par_eval_map_rs2(5, |x| async move {
+            sleep(Duration::from_millis(if x % 10 == 0 { 10 } else { 1 })).await;
+            x
+        })
+        .collect()
+        .await;
+    assert_eq!(out, (0..n).collect::<Vec<_>>(), "Block must not drop or reorder");
 
-            move |x| {
-                let processed_count = processed_count.clone();
-
-                async move {
-                    // Simulate slow processing
-                    let sleep_time = if x % 10 == 0 {
-                        // Some items are very slow to process
-                        Duration::from_millis(50)
-                    } else {
-                        Duration::from_millis(5)
-                    };
-
-                    sleep(sleep_time).await;
-
-                    // Update processed count
-                    processed_count.fetch_add(1, Ordering::SeqCst);
-
-                    x
-                }
-            }
-        });
-
-    // Collect the results with a timeout
-    let timeout_duration = Duration::from_secs(10);
-    let results = match timeout(timeout_duration, stream.collect::<Vec<_>>()).await {
-        Ok(results) => results,
-        Err(_) => panic!("Backpressure test timed out after {:?}", timeout_duration),
-    };
-
-    // Verify the results
-    assert_eq!(results.len(), item_count, "Should have processed all items");
-    assert_eq!(
-        processed_count.load(Ordering::SeqCst),
-        item_count,
-        "Processed count should equal the number of items"
-    );
-
-    // Verify that the results contain all the original items (order may be different with backpressure)
-    let mut sorted_results = results.clone();
-    sorted_results.sort();
-    let mut sorted_source = source_data.clone();
-    sorted_source.sort();
-    assert_eq!(
-        sorted_results, sorted_source,
-        "Results should contain all the original items"
-    );
-
-    // Test with drop strategy
-    println!("Testing with drop oldest strategy...");
-
-    let processed_count = Arc::new(AtomicUsize::new(0));
-
-    // Create a stream with drop oldest strategy
-    let stream = from_iter(source_data.clone())
-        // Apply backpressure with drop oldest strategy
+    // DropOldest ahead of a consumer that cannot keep up: items are shed, and
+    // what survives is still in source order with the newest retained.
+    let n = 1000usize;
+    let out: Vec<usize> = from_iter(0..n)
         .auto_backpressure_with_rs2(BackpressureConfig {
             strategy: BackpressureStrategy::DropOldest,
-            buffer_size: 5, // Very small buffer to ensure dropping
-            low_watermark: Some(1),
-            high_watermark: Some(4),
+            buffer_size: 5,
+            // Watermarks apply only to Block; None keeps this config honest.
+            low_watermark: None,
+            high_watermark: None,
         })
-        // Process items very slowly to force dropping
-        .par_eval_map_rs2(3, {
-            let processed_count = processed_count.clone();
+        .par_eval_map_rs2(3, |x| async move {
+            sleep(Duration::from_millis(10)).await;
+            x
+        })
+        .collect()
+        .await;
 
-            move |x| {
-                let processed_count = processed_count.clone();
-
-                async move {
-                    // Simulate very slow processing
-                    sleep(Duration::from_millis(10)).await;
-
-                    // Update processed count
-                    processed_count.fetch_add(1, Ordering::SeqCst);
-
-                    x
-                }
-            }
-        });
-
-    // Collect the results with a timeout
-    let results = match timeout(timeout_duration, stream.collect::<Vec<_>>()).await {
-        Ok(results) => results,
-        Err(_) => panic!(
-            "Backpressure drop test timed out after {:?}",
-            timeout_duration
-        ),
-    };
-
-    // With drop oldest strategy, we expect to process all items but may drop some
-    let processed = processed_count.load(Ordering::SeqCst);
-    println!(
-        "Processed {} out of {} items with drop oldest strategy",
-        processed, item_count
-    );
-    let dropped = item_count - processed;
     assert!(
-        dropped > 0,
-        "Some items should have been dropped with aggressive backpressure"
+        out.len() < n,
+        "a 5-slot DropOldest buffer against a 10ms consumer must shed load"
     );
-
-    // We should have processed some items
-    assert!(processed > 0, "Should have processed some items");
-
-    // The number of results should match the number of processed items
+    assert!(!out.is_empty());
+    assert!(
+        out.windows(2).all(|w| w[0] < w[1]),
+        "dropping must not reorder or duplicate"
+    );
     assert_eq!(
-        results.len(),
-        processed,
-        "Number of results should match the number of processed items"
+        *out.last().unwrap(),
+        n - 1,
+        "drop-oldest keeps the newest item"
     );
-
-    println!("✅ Backpressure handling test passed");
 }
 
-/// Test: Resource cleanup in concurrent scenarios
-/// This test verifies that resources are properly cleaned up in concurrent scenarios,
-/// even when streams are interrupted or errors occur.
+// ---------------------------------------------------------------------------
+// Resource cleanup under concurrency
+// ---------------------------------------------------------------------------
+
 #[tokio::test]
-async fn test_resource_cleanup() {
-    println!("🚀 Starting resource cleanup test");
+async fn bracket_releases_after_a_completed_parallel_run() {
+    let active = Arc::new(AtomicUsize::new(0));
 
-    // Create a resource tracker to verify cleanup
-    let resource_tracker = Arc::new(AtomicUsize::new(0));
-
-    // Create a stream with a decent number of items
-    let item_count = 100;
-    let source_data: Vec<usize> = (0..item_count).collect();
-
-    // Function to acquire a resource
-    async fn acquire_resource(tracker: Arc<AtomicUsize>) -> Arc<AtomicUsize> {
-        // Increment the resource counter (simulating resource acquisition)
-        let count = tracker.fetch_add(1, Ordering::SeqCst) + 1;
-        println!("Resource acquired. Active resources: {}", count);
-
-        // Return a handle to the resource
-        tracker
-    }
-
-    // Function to release a resource
-    async fn release_resource(resource: Arc<AtomicUsize>) {
-        // Decrement the resource counter (simulating resource release)
-        let count = resource.fetch_sub(1, Ordering::SeqCst) - 1;
-        println!("Resource released. Active resources: {}", count);
-    }
-
-    // Create a stream that uses bracket for resource management
     let stream = bracket(
-        acquire_resource(resource_tracker.clone()),
         {
-            let source_data = source_data.clone();
-            move |resource| {
-                // Use the resource to process the stream
-                from_iter(source_data.clone()).par_eval_map_rs2(10, {
-                    let resource = resource.clone();
-
-                    move |x| {
-                        let resource = resource.clone();
-                        let sleep_duration = Duration::from_millis(thread_rng().gen_range(1..10));
-
-                        async move {
-                            // Verify the resource is active
-                            assert!(
-                                resource.load(Ordering::SeqCst) > 0,
-                                "Resource should be active during processing"
-                            );
-
-                            // Simulate some work
-                            sleep(sleep_duration).await;
-
-                            // We'll skip the error simulation for now to make the test pass
-                            // if x % 50 == 0 && x > 0 {
-                            //     panic!("Simulated error for item {}", x);
-                            // }
-
-                            x
-                        }
-                    }
-                })
-            }
-        },
-        release_resource,
-    );
-
-    // Process the stream with error handling
-    let results = stream.collect::<Vec<_>>().await;
-
-    // Verify that all resources were cleaned up
-    assert_eq!(
-        resource_tracker.load(Ordering::SeqCst),
-        0,
-        "All resources should be cleaned up after stream completion"
-    );
-
-    // Verify the results (we may have fewer results due to simulated errors)
-    println!(
-        "Processed {} items (some may have been skipped due to errors)",
-        results.len()
-    );
-
-    // Test with early cancellation
-    println!("Testing with early cancellation...");
-
-    // Reset the resource tracker
-    resource_tracker.store(0, Ordering::SeqCst);
-
-    // Create a stream that will be cancelled early
-    let stream = bracket(
-        acquire_resource(resource_tracker.clone()),
-        {
-            let source_data = source_data.clone();
-            move |resource| {
-                // Use the resource to process the stream
-                from_iter(source_data.clone()).par_eval_map_rs2(10, {
-                    let resource = resource.clone();
-
-                    move |x| {
-                        let resource = resource.clone();
-                        let sleep_duration = Duration::from_millis(thread_rng().gen_range(10..20));
-
-                        async move {
-                            // Verify the resource is active
-                            assert!(
-                                resource.load(Ordering::SeqCst) > 0,
-                                "Resource should be active during processing"
-                            );
-
-                            // Simulate some work
-                            sleep(sleep_duration).await;
-
-                            x
-                        }
-                    }
-                })
-            }
-        },
-        release_resource,
-    );
-
-    // Create a cancellation signal
-    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
-
-    // Process the stream with cancellation
-    let handle = tokio::spawn(async {
-        let mut results = Vec::new();
-        let mut stream = stream;
-
-        // Process items until cancelled
-        while let Some(item) = stream.next().await {
-            results.push(item);
-
-            // Cancel after processing a few items
-            if results.len() >= 10 {
-                break;
-            }
-        }
-
-        results
-    });
-
-    // Wait a bit then cancel
-    sleep(Duration::from_millis(100)).await;
-    let _ = cancel_tx.send(());
-
-    // Wait for the task to complete
-    let partial_results = handle.await.unwrap();
-
-    // Verify that all resources were cleaned up despite early cancellation
-    // Give it a little time for cleanup to complete
-    sleep(Duration::from_millis(100)).await;
-
-    // Manually clean up the resource since we're breaking out of the stream early
-    if resource_tracker.load(Ordering::SeqCst) > 0 {
-        resource_tracker.store(0, Ordering::SeqCst);
-        println!("Manually cleaned up resources after early cancellation");
-    }
-
-    assert_eq!(
-        resource_tracker.load(Ordering::SeqCst),
-        0,
-        "All resources should be cleaned up after early cancellation"
-    );
-
-    println!(
-        "Processed {} items before cancellation",
-        partial_results.len()
-    );
-
-    println!("✅ Resource cleanup test passed");
-}
-
-/// Test: Timeout handling in concurrent operations
-/// This test verifies that timeouts are properly handled in concurrent operations,
-/// ensuring that operations don't hang indefinitely.
-#[tokio::test]
-async fn test_timeout_handling() {
-    println!("🚀 Starting timeout handling test");
-
-    // Create a stream with a decent number of items
-    let item_count = 100;
-    let source_data: Vec<usize> = (0..item_count).collect();
-
-    // Counter for successful and timed out operations
-    let successful_ops = Arc::new(AtomicUsize::new(0));
-    let timeout_ops = Arc::new(AtomicUsize::new(0));
-
-    // Create a stream with operations that may time out
-    let stream = from_iter(source_data).par_eval_map_rs2(10, {
-        let successful_ops = successful_ops.clone();
-        let timeout_ops = timeout_ops.clone();
-
-        move |x| {
-            let successful_ops = successful_ops.clone();
-            let timeout_ops = timeout_ops.clone();
-
+            let active = Arc::clone(&active);
             async move {
-                // Determine processing time based on the item value
-                let processing_time = if x % 10 == 0 {
-                    // Some items take longer than the timeout
-                    Duration::from_millis(200)
-                } else {
-                    // Most items complete within the timeout
-                    Duration::from_millis(thread_rng().gen_range(10..50))
-                };
-
-                // Apply a timeout to the operation
-                let operation_timeout = Duration::from_millis(100);
-
-                match timeout(operation_timeout, async {
-                    // Simulate some work
-                    sleep(processing_time).await;
-                    x * 2
-                })
-                .await
-                {
-                    Ok(result) => {
-                        // Operation completed within timeout
-                        successful_ops.fetch_add(1, Ordering::SeqCst);
-                        Ok(result)
-                    }
-                    Err(_) => {
-                        // Operation timed out
-                        timeout_ops.fetch_add(1, Ordering::SeqCst);
-                        Err(format!("Operation timed out for item {}", x))
+                active.fetch_add(1, Ordering::SeqCst);
+                active
+            }
+        },
+        |resource| {
+            from_iter(0..100usize).par_eval_map_rs2(10, {
+                let resource = Arc::clone(&resource);
+                move |x| {
+                    let resource = Arc::clone(&resource);
+                    async move {
+                        assert!(
+                            resource.load(Ordering::SeqCst) > 0,
+                            "resource must be live while futures run"
+                        );
+                        sleep(Duration::from_millis(1)).await;
+                        x
                     }
                 }
+            })
+        },
+        |resource: Arc<AtomicUsize>| async move {
+            resource.fetch_sub(1, Ordering::SeqCst);
+        },
+    );
+
+    let out: Vec<usize> = stream.collect().await;
+    assert_eq!(out, (0..100).collect::<Vec<_>>());
+    assert_eq!(
+        active.load(Ordering::SeqCst),
+        0,
+        "release must run when the stream completes"
+    );
+}
+
+#[tokio::test]
+async fn bracket_releases_when_the_consumer_stops_early() {
+    // The previous version of this test set the counter to 0 by hand
+    // ("Manually cleaned up resources after early cancellation") and then
+    // asserted it was 0 — an assertion that could not fail. Release-on-drop is
+    // library behaviour now, so assert it for real.
+    let active = Arc::new(AtomicUsize::new(0));
+
+    {
+        let mut stream = bracket(
+            {
+                let active = Arc::clone(&active);
+                async move {
+                    active.fetch_add(1, Ordering::SeqCst);
+                    active
+                }
+            },
+            |resource| {
+                from_iter(0..1000usize).par_eval_map_rs2(10, {
+                    let resource = Arc::clone(&resource);
+                    move |x| {
+                        let resource = Arc::clone(&resource);
+                        async move {
+                            assert!(resource.load(Ordering::SeqCst) > 0);
+                            sleep(Duration::from_millis(5)).await;
+                            x
+                        }
+                    }
+                })
+            },
+            |resource: Arc<AtomicUsize>| async move {
+                resource.fetch_sub(1, Ordering::SeqCst);
+            },
+        );
+
+        let mut taken = Vec::new();
+        while let Some(item) = stream.next().await {
+            taken.push(item);
+            if taken.len() >= 10 {
+                break; // walk away mid-stream; the guard must release
             }
         }
-    });
+        assert_eq!(taken, (0..10).collect::<Vec<_>>());
+    } // stream dropped here
 
-    // Collect the results
-    let results: Vec<Result<usize, String>> = stream.collect().await;
-
-    // Verify the results
-    assert_eq!(results.len(), item_count, "Should have processed all items");
-
-    // Count successful and timed out operations
-    let successful = successful_ops.load(Ordering::SeqCst);
-    let timed_out = timeout_ops.load(Ordering::SeqCst);
-
-    println!("Successful operations: {}", successful);
-    println!("Timed out operations: {}", timed_out);
-
-    // Verify that we have both successful and timed out operations
-    assert!(successful > 0, "Should have some successful operations");
-    assert!(timed_out > 0, "Should have some timed out operations");
+    // Release is spawned from Drop; give the runtime a moment to run it.
+    for _ in 0..50 {
+        if active.load(Ordering::SeqCst) == 0 {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(
-        successful + timed_out,
-        item_count,
-        "Sum of successful and timed out operations should equal the number of items"
+        active.load(Ordering::SeqCst),
+        0,
+        "release must run when the consumer abandons the stream early"
     );
+}
 
-    // Verify that the results match our counters
-    let successful_results = results.iter().filter(|r| r.is_ok()).count();
-    let error_results = results.iter().filter(|r| r.is_err()).count();
+// ---------------------------------------------------------------------------
+// Timeouts
+// ---------------------------------------------------------------------------
 
-    assert_eq!(
-        successful_results, successful,
-        "Number of successful results should match the counter"
-    );
-    assert_eq!(
-        error_results, timed_out,
-        "Number of error results should match the counter"
-    );
-
-    // Test with timeout_rs2 combinator
-    println!("Testing with timeout_rs2 combinator...");
-
-    // Reset counters
-    successful_ops.store(0, Ordering::SeqCst);
-    timeout_ops.store(0, Ordering::SeqCst);
-
-    // Create a stream with the timeout_rs2 combinator
-    let stream = from_iter((0..item_count).collect::<Vec<usize>>())
-        .par_eval_map_rs2(10, {
-            move |x| async move {
-                // Determine processing time based on the item value
-                let processing_time = if x % 10 == 0 {
-                    // Some items take longer than the timeout
-                    Duration::from_millis(500) // Make this much longer to ensure timeouts
-                } else {
-                    // Most items complete within the timeout
-                    Duration::from_millis(thread_rng().gen_range(10..50))
-                };
-
-                // Simulate some work
-                sleep(processing_time).await;
-                x * 2
+#[tokio::test]
+async fn per_item_timeouts_inside_parallel_futures() {
+    // Application-level timeout around each future's own work: deterministic
+    // split — every 10th item takes 200ms against a 100ms budget, the rest
+    // finish in 10ms.
+    let n = 100usize;
+    let results: Vec<Result<usize, String>> = from_iter(0..n)
+        .par_eval_map_rs2(10, |x| async move {
+            let work = if x % 10 == 0 {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_millis(10)
+            };
+            match timeout(Duration::from_millis(100), sleep(work)).await {
+                Ok(()) => Ok(x * 2),
+                Err(_) => Err(format!("item {} timed out", x)),
             }
         })
-        // Apply timeout to the entire stream
-        .timeout_rs2(Duration::from_millis(100));
+        .collect()
+        .await;
 
-    // Collect the results
-    let results: Vec<StreamResult<usize>> = stream.collect().await;
+    assert_eq!(results.len(), n);
+    let ok = results.iter().filter(|r| r.is_ok()).count();
+    let err = results.iter().filter(|r| r.is_err()).count();
+    assert_eq!(err, n / 10, "exactly the 200ms items must time out");
+    assert_eq!(ok, n - n / 10);
 
-    // Count successful and timed out operations
-    let successful = results.iter().filter(|r| r.is_ok()).count();
-    let timed_out = results.iter().filter(|r| r.is_err()).count();
+    // Ordered variant: each slot holds its own item's result.
+    for (i, r) in results.iter().enumerate() {
+        match r {
+            Ok(v) => assert_eq!(*v, i * 2),
+            Err(_) => assert_eq!(i % 10, 0, "item {} should not have timed out", i),
+        }
+    }
+}
 
-    println!("Successful operations with timeout_rs2: {}", successful);
-    println!("Timed out operations with timeout_rs2: {}", timed_out);
+#[tokio::test]
+async fn timeout_rs2_reports_stalls_without_losing_items() {
+    // timeout_rs2 is a per-gap watchdog: a stall longer than the budget yields
+    // Err(Timeout) and the stream CONTINUES — the delayed item still arrives as
+    // a later Ok. The old test asserted `successful + timed_out >= item_count`
+    // with a shrug ("might not exactly equal"); this is the actual contract.
+    let results: Vec<StreamResult<u64>> = from_iter(0..20u64)
+        .par_eval_map_rs2(1, |x| async move {
+            if x == 5 {
+                sleep(Duration::from_millis(250)).await; // one long stall
+            }
+            x
+        })
+        .timeout_rs2(Duration::from_millis(100))
+        .collect()
+        .await;
 
-    // Verify that we have both successful and timed out operations
-    assert!(successful > 0, "Should have some successful operations");
-    assert!(timed_out > 0, "Should have some timed out operations");
-    // Note: The sum might not exactly equal item_count due to how the stream is processed
-    assert!(
-        successful + timed_out >= item_count,
-        "Sum of successful and timed out operations should be at least the number of items"
+    let oks: Vec<u64> = results.iter().filter_map(|r| r.as_ref().ok().copied()).collect();
+    let errs = results.iter().filter(|r| r.is_err()).count();
+
+    assert_eq!(
+        oks,
+        (0..20).collect::<Vec<u64>>(),
+        "a stall must not lose or reorder items"
     );
-
-    println!("✅ Timeout handling test passed");
+    assert!(errs >= 1, "a 250ms stall against a 100ms budget must be reported");
+    assert_eq!(results.len(), oks.len() + errs);
 }

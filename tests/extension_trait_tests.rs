@@ -234,15 +234,20 @@ fn test_par_eval_map_rs2() {
         let stream = from_iter(vec![1, 2, 3, 4, 5]);
 
         let result = stream
-            .par_eval_map_rs2(2, |x| async move { x * 2 })
+            // Earlier items finish later, so order is actually under test.
+            .par_eval_map_rs2(2, |x| async move {
+                for _ in 0..(6 - x) {
+                    tokio::task::yield_now().await;
+                }
+                x * 2
+            })
             .collect::<Vec<_>>()
             .await;
 
-        // Sort since parallel execution might change order
-        let mut sorted_result = result.clone();
-        sorted_result.sort();
-
-        assert_eq!(sorted_result, vec![2, 4, 6, 8, 10]);
+        // The ORDERED variant: source order must survive. Sorting first (as
+        // this test used to) would hide exactly the reorder bug this
+        // combinator historically had.
+        assert_eq!(result, vec![2, 4, 6, 8, 10]);
     });
 }
 
@@ -710,23 +715,44 @@ fn test_collect_rs2_empty_stream() {
 }
 
 #[test]
+#[allow(deprecated)] // exercising the deprecated shim until it is removed
 fn test_collect_with_config_rs2() {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
         // Create a stream of numbers
         let stream = from_iter(vec![1, 2, 3, 4, 5]);
 
-        // Create a custom buffer configuration with a small initial capacity
+        // BufferConfig is now ignored; the point of this test is that the
+        // deprecated shim still collects everything.
         let config = BufferConfig {
             initial_capacity: 2,
             max_capacity: Some(10),
             growth_strategy: GrowthStrategy::Exponential(2.0),
         };
 
-        // Collect into a Vec with custom buffer configuration
         let result = stream.collect_with_config_rs2::<Vec<_>>(config).await;
 
         // Check that all items were collected correctly
+        assert_eq!(result, vec![1, 2, 3, 4, 5]);
+    });
+}
+
+#[test]
+#[allow(deprecated)]
+fn test_collect_with_config_rs2_no_longer_truncates() {
+    // max_capacity used to cap the item count and silently drop the rest.
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        let config = BufferConfig {
+            initial_capacity: 2,
+            max_capacity: Some(3),
+            growth_strategy: GrowthStrategy::Exponential(2.0),
+        };
+
+        let result = from_iter(vec![1, 2, 3, 4, 5])
+            .collect_with_config_rs2::<Vec<_>>(config)
+            .await;
+
         assert_eq!(result, vec![1, 2, 3, 4, 5]);
     });
 }
@@ -912,7 +938,7 @@ fn test_interleave_rs2() {
 
         // Apply interleave
         let result = main_stream
-            .interleave_rs2(vec![stream1, stream2])
+            .interleave_many_rs2(vec![stream1, stream2])
             .collect::<Vec<_>>()
             .await;
 
@@ -932,7 +958,7 @@ fn test_interleave_rs2_different_lengths() {
 
         // Apply interleave
         let result = main_stream
-            .interleave_rs2(vec![stream1, stream2])
+            .interleave_many_rs2(vec![stream1, stream2])
             .collect::<Vec<_>>()
             .await;
 
@@ -952,7 +978,7 @@ fn test_interleave_rs2_empty_streams() {
 
         // Apply interleave
         let result = main_stream
-            .interleave_rs2(vec![empty_stream1, empty_stream2])
+            .interleave_many_rs2(vec![empty_stream1, empty_stream2])
             .collect::<Vec<_>>()
             .await;
 
@@ -972,7 +998,7 @@ fn test_interleave_rs2_all_empty() {
 
         // Apply interleave
         let result = main_stream
-            .interleave_rs2(vec![empty_stream1, empty_stream2])
+            .interleave_many_rs2(vec![empty_stream1, empty_stream2])
             .collect::<Vec<_>>()
             .await;
 
@@ -982,11 +1008,11 @@ fn test_interleave_rs2_all_empty() {
 }
 
 #[test]
-fn test_tick_rs() {
+fn test_tick() {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
         // Create a stream that emits a value at a fixed rate
-        let stream = empty::<i32>().tick_rs(Duration::from_millis(50), 42);
+        let stream = tick(Duration::from_millis(50), 42);
 
         // Take only 3 items to keep the test short
         let result = stream.take(3).collect::<Vec<_>>().await;
@@ -1007,15 +1033,12 @@ fn test_bracket_rs() {
         let acquired_clone = Arc::clone(&acquired);
         let released_clone = Arc::clone(&released);
 
-        // Create a stream using bracket_rs
-        let stream = empty::<i32>().bracket_rs(
+        // bracket_rs runs the RECEIVER between acquire and release. (It used
+        // to take a use_fn and silently discard the receiver.)
+        let stream = from_iter(vec![1, 2, 3]).bracket_rs(
             async move {
                 *acquired_clone.lock().unwrap() = true;
                 "resource"
-            },
-            |resource| {
-                assert_eq!(resource, "resource");
-                from_iter(vec![1, 2, 3])
             },
             move |resource| async move {
                 assert_eq!(resource, "resource");
@@ -1026,7 +1049,7 @@ fn test_bracket_rs() {
         // Collect the stream
         let result = stream.collect::<Vec<_>>().await;
 
-        // Verify the stream produced the expected values
+        // The receiver's own items must flow through.
         assert_eq!(result, vec![1, 2, 3]);
 
         // Verify resource was acquired and released
@@ -1042,9 +1065,10 @@ fn test_rate_limit_backpressure() {
         // Create a stream of results with explicit error type
         let stream = from_iter(vec![Ok::<i32, &str>(1), Ok(2), Ok(3), Ok(4), Ok(5)]);
 
-        // Apply rate_limit_backpressure
+        // Real rate limiting now: 100 items/sec is far above what 5 items
+        // need, so this checks the passthrough path (values and order).
         let result = stream
-            .rate_limit_backpressure_rs2(2)
+            .rate_limit_backpressure_rs2(100, Duration::from_secs(1))
             .collect::<Vec<_>>()
             .await;
 
@@ -1067,7 +1091,9 @@ fn test_bracket_case_extension() {
         let exit_case_clone = Arc::clone(&exit_case);
 
         // Create a stream using bracket_case extension method
-        let stream = from_iter(vec![Ok(1), Ok(2), Ok(3)]).bracket_case_rs2(
+        // bracket_case is a constructor: the old bracket_case_rs2 method
+        // discarded its receiver, which is why it is deprecated.
+        let stream = bracket_case(
             async move {
                 *acquired_clone.lock().unwrap() = true;
                 "resource"
@@ -1113,7 +1139,9 @@ fn test_bracket_case_extension_with_error() {
         let exit_case_clone = Arc::clone(&exit_case);
 
         // Create a stream using bracket_case extension method with an error
-        let stream = from_iter(vec![Ok(1), Ok(2), Ok(3)]).bracket_case_rs2(
+        // bracket_case is a constructor: the old bracket_case_rs2 method
+        // discarded its receiver, which is why it is deprecated.
+        let stream = bracket_case(
             async move {
                 *acquired_clone.lock().unwrap() = true;
                 "resource"
@@ -1139,9 +1167,16 @@ fn test_bracket_case_extension_with_error() {
         assert!(*acquired.lock().unwrap());
         assert!(*released.lock().unwrap());
 
-        // Verify exit case was Completed (even with an error in the stream)
+        // In-band `Err` items are data, not stream failure — the same way a
+        // `Left` is in FS2, whose ExitCase carries a Throwable from the effect's
+        // error channel rather than an element value. The stream ran to
+        // exhaustion, so the exit case is Completed.
         let case = exit_case.lock().unwrap().clone().unwrap();
-        assert!(case.contains("Completed"));
+        assert!(
+            case.contains("Completed"),
+            "a stream containing Err items still completes; got {}",
+            case
+        );
     });
 }
 
@@ -1204,23 +1239,10 @@ fn test_map_parallel_rs2() {
         // Collect the results
         let results: Vec<usize> = stream.collect().await;
 
-        // Sort since parallel execution might change order
-        let mut sorted_results = results.clone();
-        sorted_results.sort();
-
-        // Verify the results
-        assert_eq!(results.len(), item_count, "Should have processed all items");
-
-        // Create expected results
+        // map_parallel routes through the ORDERED parallel path: exact order,
+        // no sort-first ceremony.
         let expected: Vec<usize> = source_data.iter().map(|&x| x * 2).collect();
-        let mut sorted_expected = expected.clone();
-        sorted_expected.sort();
-
-        // Verify that the results are correctly transformed
-        assert_eq!(
-            sorted_results, sorted_expected,
-            "Results should match expected transformations"
-        );
+        assert_eq!(results, expected);
     });
 }
 
@@ -1240,22 +1262,8 @@ fn test_map_parallel_with_concurrency_rs2() {
         // Collect the results
         let results: Vec<usize> = stream.collect().await;
 
-        // Sort since parallel execution might change order
-        let mut sorted_results = results.clone();
-        sorted_results.sort();
-
-        // Verify the results
-        assert_eq!(results.len(), item_count, "Should have processed all items");
-
-        // Create expected results
+        // Ordered parallel path: exact order.
         let expected: Vec<usize> = source_data.iter().map(|&x| x * 3).collect();
-        let mut sorted_expected = expected.clone();
-        sorted_expected.sort();
-
-        // Verify that the results are correctly transformed
-        assert_eq!(
-            sorted_results, sorted_expected,
-            "Results should match expected transformations"
-        );
+        assert_eq!(results, expected);
     });
 }

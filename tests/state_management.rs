@@ -20,8 +20,8 @@ struct TestState {
 }
 
 impl KeyExtractor<TestData> for fn(&TestData) -> String {
-    fn extract_key(&self, item: &TestData) -> String {
-        self(item)
+    fn extract_key(&self, item: &TestData) -> Result<String, StateError> {
+        Ok(self(item))
     }
 }
 
@@ -106,38 +106,30 @@ async fn test_stateful_filter() {
     let config = StateConfig::new();
     let key_extractor: fn(&TestData) -> String = |data| data.id.to_string();
     let data = vec![
-        TestData {
-            id: 1,
-            value: "hello".to_string(),
-            count: 10,
-        },
-        TestData {
-            id: 1,
-            value: "world".to_string(),
-            count: 20,
-        },
-        TestData {
-            id: 2,
-            value: "test".to_string(),
-            count: 30,
-        },
+        TestData { id: 1, value: "hello".to_string(), count: 10 },
+        TestData { id: 1, value: "world".to_string(), count: 20 },
+        TestData { id: 1, value: "repeat".to_string(), count: 20 }, // not above the mark
+        TestData { id: 1, value: "lower".to_string(), count: 5 },   // below the mark
+        TestData { id: 2, value: "test".to_string(), count: 30 },
     ];
+    // High-water-mark filter: pass only items strictly above the key's
+    // previous maximum, and RECORD the new maximum. The old version of this
+    // test read state but never wrote it, so the predicate was always
+    // comparing against zero — a completely stateless filter passed it
+    // identically, and nothing was ever filtered out.
     let stream = futures::stream::iter(data);
     let result_stream =
         stream.stateful_filter_rs2(config, key_extractor, |item, state_access: StateAccess| {
             let item = item.clone();
             let state_access = state_access.clone();
             Box::pin(async move {
-                let state_bytes = state_access.get().await.unwrap_or(Vec::new());
-                let state: TestState = if state_bytes.is_empty() {
-                    TestState {
-                        total_count: 0,
-                        last_value: String::new(),
-                    }
+                let high: u32 = state_access.get_as().await?.unwrap_or(0);
+                if item.count > high {
+                    state_access.set_as(&item.count).await?;
+                    Ok(true)
                 } else {
-                    serde_json::from_slice(&state_bytes).unwrap()
-                };
-                Ok(item.count as u64 > state.total_count)
+                    Ok(false)
+                }
             })
         });
     let results: Vec<TestData> = result_stream
@@ -146,10 +138,16 @@ async fn test_stateful_filter() {
         .into_iter()
         .map(|r| r.unwrap())
         .collect();
-    assert_eq!(results.len(), 3);
-    assert_eq!(results[0].count, 10);
-    assert_eq!(results[1].count, 20);
-    assert_eq!(results[2].count, 30);
+
+    // Input per key 1: counts 10, 20 — both rising, both pass. A repeat of 20
+    // and a lower 5 for key 1 must be dropped; key 2's 30 passes on its own
+    // high-water mark.
+    let counts: Vec<(u64, u32)> = results.iter().map(|d| (d.id, d.count)).collect();
+    assert_eq!(
+        counts,
+        vec![(1, 10), (1, 20), (2, 30)],
+        "rising counts pass; the state write must stick for the NEXT event"
+    );
 }
 
 #[tokio::test]
@@ -178,7 +176,7 @@ async fn test_stateful_fold() {
         config,
         key_extractor,
         0u64,
-        |acc, item, _state_access: StateAccess| {
+        |acc, item| {
             let fut = async move { Ok(acc + item.count as u64) };
             Box::pin(fut)
         },
@@ -250,146 +248,120 @@ async fn test_stateful_window() {
         .into_iter()
         .map(|r| r.unwrap())
         .collect();
-    assert_eq!(results.len(), 1);
-    assert!(results[0].contains("Window sum: 30"));
+    // Three same-key items, window size 2: one full window [10, 20], and the
+    // trailing 30 is DROPPED — the default is emit_partial=false, pinned here
+    // explicitly rather than by accident. (`contains("Window sum: 30")` used
+    // to pass against "Total: 30" as well.)
+    assert_eq!(results, vec!["Window sum: 30, Total: 30".to_string()]);
+}
+
+#[tokio::test]
+async fn test_stateful_window_partial_flush_is_opt_in() {
+    // The _advanced variant's emit_partial flag flushes the trailing partial
+    // window at end of stream instead of discarding it. Both modes pinned:
+    // opt-in flush sees [10,20] then [30]; the default drops the [30].
+    let key_extractor: fn(&TestData) -> String = |data| data.id.to_string();
+    let data = vec![
+        TestData { id: 1, value: "a".to_string(), count: 10 },
+        TestData { id: 1, value: "b".to_string(), count: 20 },
+        TestData { id: 1, value: "c".to_string(), count: 30 },
+    ];
+
+    let sums = |emit_partial: bool| {
+        let data = data.clone();
+        async move {
+            futures::stream::iter(data)
+                .stateful_window_rs2_advanced(
+                    StateConfig::new(),
+                    key_extractor,
+                    2,
+                    None,
+                    emit_partial,
+                    |window: Vec<TestData>, _state: StateAccess| {
+                        Box::pin(async move {
+                            Ok(window.iter().map(|d| d.count as u64).sum::<u64>())
+                        })
+                    },
+                )
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .map(|r| r.unwrap())
+                .collect::<Vec<u64>>()
+        }
+    };
+
+    assert_eq!(
+        sums(true).await,
+        vec![30, 30],
+        "emit_partial=true must flush the trailing [30] window"
+    );
+    assert_eq!(
+        sums(false).await,
+        vec![30],
+        "emit_partial=false drops the trailing partial by design"
+    );
 }
 
 #[tokio::test]
 async fn test_stateful_join() {
+    // Deterministic: the lefts are an instant stream, the rights are held
+    // behind a sleep barrier until every left is buffered. The pair set is
+    // then exact — the old version interleaved with yield_now and hedged
+    // ("at least one of", "if we got both results, that's great").
     let config = StateConfig::new();
     let key_extractor1 = CustomKeyExtractor::new(|data: &TestData| data.id.to_string());
     let key_extractor2 = CustomKeyExtractor::new(|data: &TestData| data.id.to_string());
 
-    // Create test data with matching keys
     let data1 = vec![
-        TestData {
-            id: 1,
-            value: "hello".to_string(),
-            count: 10,
-        },
-        TestData {
-            id: 2,
-            value: "world".to_string(),
-            count: 20,
-        },
+        TestData { id: 1, value: "hello".to_string(), count: 10 },
+        TestData { id: 2, value: "world".to_string(), count: 20 },
     ];
     let data2 = vec![
-        TestData {
-            id: 1,
-            value: "test".to_string(),
-            count: 30,
-        },
-        TestData {
-            id: 2,
-            value: "join".to_string(),
-            count: 40,
-        },
+        TestData { id: 1, value: "test".to_string(), count: 30 },
+        TestData { id: 2, value: "join".to_string(), count: 40 },
     ];
 
-    // Create interleaved streams to ensure deterministic behavior
-    let (stream1_tx, stream1_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (stream2_tx, stream2_rx) = tokio::sync::mpsc::unbounded_channel();
-
-    // Spawn a task to send items in an interleaved manner
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let max_len = data1.len().max(data2.len());
-        for i in 0..max_len {
-            if i < data1.len() {
-                stream1_tx.send(data1[i].clone()).unwrap();
-            }
-            if i < data2.len() {
-                stream2_tx.send(data2[i].clone()).unwrap();
-            }
-            // Small yield to allow polling
-            tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        for d in data2 {
+            tx.send(d).unwrap();
         }
     });
+    let stream2 = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
 
-    let stream1 = tokio_stream::wrappers::UnboundedReceiverStream::new(stream1_rx);
-    let stream2 = tokio_stream::wrappers::UnboundedReceiverStream::new(stream2_rx);
-
-    let result_stream = stream1.stateful_join_rs2(
+    let result_stream = futures::stream::iter(data1).stateful_join_rs2(
         Box::pin(stream2),
         config,
         key_extractor1,
         key_extractor2,
-        std::time::Duration::from_secs(10), // Longer window for deterministic results
+        std::time::Duration::from_secs(10),
         |left: TestData, right: TestData, state_access: StateAccess| {
             let fut = async move {
-                let state_bytes = state_access.get().await.unwrap_or(Vec::new());
-                let mut state: TestState = if state_bytes.is_empty() {
-                    TestState {
-                        total_count: 0,
-                        last_value: String::new(),
-                    }
-                } else {
-                    serde_json::from_slice(&state_bytes).unwrap()
-                };
-                state.total_count += left.count as u64 + right.count as u64;
-                let state_bytes = serde_json::to_vec(&state).unwrap();
-                state_access.set(&state_bytes).await.unwrap();
-                Ok(format!(
-                    "{} + {} = {}",
-                    left.value, right.value, state.total_count
-                ))
+                // Per-key running total through the typed handle.
+                let total = state_access
+                    .update(0u64, |t| t + left.count as u64 + right.count as u64)
+                    .await?;
+                Ok(format!("{} + {} = {}", left.value, right.value, total))
             };
             Box::pin(fut)
         },
     );
 
-    let results: Vec<String> = result_stream
+    let mut results: Vec<String> = result_stream
         .collect::<Vec<_>>()
         .await
         .into_iter()
         .map(|r| r.unwrap())
         .collect();
-    println!("JOIN RESULTS: {:?}", results);
+    results.sort();
 
-    // With interleaved streams and longer window, we should get consistent results
-    assert!(
-        !results.is_empty(),
-        "Expected at least one join result, got {}",
-        results.len()
+    assert_eq!(
+        results,
+        vec!["hello + test = 40".to_string(), "world + join = 60".to_string()],
+        "each key pairs exactly once, with per-key state totals"
     );
-    assert!(
-        results.len() >= 2,
-        "Expected at least 2 join results, got {}",
-        results.len()
-    );
-
-    // Check that we have the expected join results
-    let mut found_hello_test = false;
-    let mut found_world_join = false;
-
-    for result in &results {
-        if result.contains("hello + test = 40") {
-            found_hello_test = true;
-        }
-        if result.contains("world + join = 60") {
-            found_world_join = true;
-        }
-    }
-
-    // We should have at least one of the expected joins
-    assert!(
-        found_hello_test || found_world_join,
-        "Expected at least one of the join results, got: {:?}",
-        results
-    );
-
-    // If we got both results, that's great
-    if results.len() >= 2 {
-        assert!(
-            found_hello_test,
-            "Expected 'hello + test = 40' in results: {:?}",
-            results
-        );
-        assert!(
-            found_world_join,
-            "Expected 'world + join = 60' in results: {:?}",
-            results
-        );
-    }
 }
 
 #[tokio::test]
@@ -466,6 +438,12 @@ async fn test_stateful_filter_user_events() {
             timestamp: 2000,
             data: std::collections::HashMap::new(),
         },
+        UserEvent {
+            user_id: "user1".to_string(),
+            event_type: "over_budget".to_string(),
+            timestamp: 3000,
+            data: std::collections::HashMap::new(),
+        },
     ]);
 
     let config = StateConfig::default();
@@ -506,11 +484,17 @@ async fn test_stateful_filter_user_events() {
         .collect::<Vec<_>>()
         .await;
 
-    assert_eq!(results.len(), 2);
+    // The cap must BITE: with three events and a limit of 2, the third is
+    // dropped. (The old input had exactly two events, so the filter never
+    // filtered anything and an always-true predicate passed identically.)
     assert!(results.iter().all(|r| r.is_ok()));
     let events: Vec<UserEvent> = results.into_iter().map(|r| r.unwrap()).collect();
-    assert_eq!(events[0].event_type, "login");
-    assert_eq!(events[1].event_type, "purchase");
+    let types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
+    assert_eq!(
+        types,
+        vec!["login", "purchase"],
+        "the third event exceeds the per-key budget of 2 and must be dropped"
+    );
 }
 
 #[tokio::test]
@@ -538,7 +522,7 @@ async fn test_stateful_fold_user_events() {
             config,
             key_extractor,
             0u64,
-            |acc, _event, _state_access: StateAccess| Box::pin(async move { Ok(acc + 1) }),
+            |acc, _event| Box::pin(async move { Ok(acc + 1) }),
         )
         .collect::<Vec<_>>()
         .await;
@@ -609,62 +593,18 @@ async fn test_stateful_window_user_events() {
 
 #[tokio::test]
 async fn test_stateful_join_user_events() {
-    // Create interleaved data to ensure both streams are polled within the join window
-    let stream1_data = vec![
-        TestData {
-            id: 1,
-            value: "test1".to_string(),
-            count: 10,
-        },
-        TestData {
-            id: 2,
-            value: "test2".to_string(),
-            count: 20,
-        },
-    ];
-
-    let stream2_data = vec![
-        TestData {
-            id: 1,
-            value: "join1".to_string(),
-            count: 30,
-        },
-        TestData {
-            id: 3,
-            value: "join3".to_string(),
-            count: 40,
-        },
-    ];
-
-    // Interleave the events
-    let mut interleaved = Vec::new();
-    let max_len = stream1_data.len().max(stream2_data.len());
-    for i in 0..max_len {
-        if i < stream1_data.len() {
-            interleaved.push((Some(stream1_data[i].clone()), None));
-        }
-        if i < stream2_data.len() {
-            interleaved.push((None, Some(stream2_data[i].clone())));
-        }
-    }
-
-    // Split into two streams: one for stream1, one for stream2, but yield alternately
-    let (stream1_tx, stream1_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (stream2_tx, stream2_rx) = tokio::sync::mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        for (data1, data2) in interleaved {
-            if let Some(d1) = data1 {
-                stream1_tx.send(d1).unwrap();
-            }
-            if let Some(d2) = data2 {
-                stream2_tx.send(d2).unwrap();
-            }
-            // Small yield to allow polling
-            tokio::task::yield_now().await;
-        }
-    });
-    let stream1 = tokio_stream::wrappers::UnboundedReceiverStream::new(stream1_rx);
-    let stream2 = tokio_stream::wrappers::UnboundedReceiverStream::new(stream2_rx);
+    // Keys: 1 on both sides, 2 left-only, 3 right-only — exactly one pair is
+    // possible under ANY interleaving, so plain instant streams suffice. (The
+    // old version hand-rolled channels and yield_now for a result that was
+    // already deterministic.)
+    let stream1 = futures::stream::iter(vec![
+        TestData { id: 1, value: "test1".to_string(), count: 10 },
+        TestData { id: 2, value: "test2".to_string(), count: 20 },
+    ]);
+    let stream2 = futures::stream::iter(vec![
+        TestData { id: 1, value: "join1".to_string(), count: 30 },
+        TestData { id: 3, value: "join3".to_string(), count: 40 },
+    ]);
 
     let config = StateConfig::default();
     let key_extractor1 = CustomKeyExtractor::new(|data: &TestData| data.id.to_string());

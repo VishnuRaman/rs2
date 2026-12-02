@@ -115,10 +115,8 @@ async fn main() {
         .collect::<Vec<_>>();
 
     println!("  Brute force detections:");
-    for detection in &brute_force_stream {
-        if let Some(msg) = detection {
-            println!("    {}", msg);
-        }
+    for msg in &brute_force_stream {
+        println!("    {}", msg);
     }
 
     // Example 2: Detect port scanning (2 port scan events)
@@ -176,10 +174,8 @@ async fn main() {
         .collect::<Vec<_>>();
 
     println!("  Port scan detections:");
-    for detection in &anomaly_stream {
-        if let Some(msg) = detection {
-            println!("    {}", msg);
-        }
+    for msg in &anomaly_stream {
+        println!("    {}", msg);
     }
 
     // Example 3: Detect time-based patterns (events within 100ms)
@@ -235,15 +231,29 @@ async fn main() {
         .collect::<Vec<_>>();
 
     println!("  Time-based pattern detections:");
-    for detection in &time_pattern_stream {
-        if let Some(msg) = detection {
-            println!("    {}", msg);
-        }
+    for msg in &time_pattern_stream {
+        println!("    {}", msg);
     }
 
     // Example 4: Detect multi-pattern sequences
     println!("\n4. Detect Multi-Pattern Sequences:");
-    let multi_pattern_stream = futures::stream::iter(events.clone())
+    // Patterns are assembled PER KEY (here, per IP). In the shared sample data
+    // no single IP has both a failed login and a data access, so this section
+    // could never match; give it a sequence from one IP that does.
+    let mixed_events: Vec<SecurityEvent> = [
+        ("login_failed", 3000, 2),
+        ("login_failed", 3010, 2),
+        ("data_access", 3020, 4),
+    ]
+    .into_iter()
+    .map(|(event_type, timestamp, severity)| SecurityEvent {
+        ip_address: "192.168.1.200".to_string(),
+        event_type: event_type.to_string(),
+        timestamp,
+        severity,
+    })
+    .collect();
+    let multi_pattern_stream = futures::stream::iter(mixed_events)
         .stateful_pattern_rs2(
             rs2_stream::state::StateConfig::new(),
             CustomKeyExtractor::new(|event: &SecurityEvent| event.ip_address.clone()),
@@ -296,10 +306,8 @@ async fn main() {
         .collect::<Vec<_>>();
 
     println!("  Multi-pattern detections:");
-    for detection in &multi_pattern_stream {
-        if let Some(msg) = detection {
-            println!("    {}", msg);
-        }
+    for msg in &multi_pattern_stream {
+        println!("    {}", msg);
     }
 
     println!("\n=== Stateful Pattern Example Complete ===");

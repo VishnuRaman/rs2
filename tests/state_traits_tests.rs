@@ -1,7 +1,7 @@
 use rs2_stream::state::traits::StateStorageType;
 use rs2_stream::state::{
     CustomKeyExtractor, InMemoryState, KeyExtractor, StateConfig, StateError, StateResult,
-    StateStorage, FieldKeyExtractor,
+    StateStorage, FieldKeyExtractor, TryKeyExtractor,
 };
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -48,7 +48,7 @@ fn test_key_extractor_trait() {
         value: "test".to_string(),
     };
 
-    let key = extractor.extract_key(&data);
+    let key = extractor.extract_key(&data).unwrap();
     assert_eq!(key, "key_42");
 }
 
@@ -61,7 +61,7 @@ fn test_custom_key_extractor_with_string() {
         value: "user_123".to_string(),
     };
 
-    let key = extractor.extract_key(&data);
+    let key = extractor.extract_key(&data).unwrap();
     assert_eq!(key, "user_123");
 }
 
@@ -75,7 +75,7 @@ fn test_custom_key_extractor_with_complex_key() {
         value: "session_abc".to_string(),
     };
 
-    let key = extractor.extract_key(&data);
+    let key = extractor.extract_key(&data).unwrap();
     assert_eq!(key, "100:session_abc");
 }
 
@@ -107,27 +107,18 @@ async fn test_state_storage_trait_implementation() {
 }
 
 #[test]
-fn test_state_error_variants() {
-    // Test serialization error
-    let serialization_error =
-        StateError::Serialization(serde_json::from_str::<u32>("not a number").unwrap_err());
-    match serialization_error {
-        StateError::Serialization(_) => (),
-        _ => panic!("Expected Serialization variant"),
+fn test_state_error_from_serde() {
+    // The API surface worth pinning here is the `#[from]` conversion: a
+    // serde_json error goes through `?` and lands in the right variant. (The
+    // old test constructed each variant and matched it back against itself —
+    // a tautology — with assert!(true) arms.)
+    fn parse(input: &str) -> Result<u32, StateError> {
+        Ok(serde_json::from_str::<u32>(input)?)
     }
-
-    // Test storage error
-    let storage_error = StateError::Storage("Storage error".to_string());
-    match storage_error {
-        StateError::Storage(_) => assert!(true),
-        _ => assert!(false, "Expected Storage error"),
-    }
-
-    // Test validation error
-    let validation_error = StateError::Validation("Invalid config".to_string());
-    match validation_error {
-        StateError::Validation(_) => assert!(true),
-        _ => assert!(false, "Expected Validation error"),
+    assert_eq!(parse("42").unwrap(), 42);
+    match parse("not a number") {
+        Err(StateError::Serialization(_)) => {}
+        other => panic!("`?` must convert into Serialization, got {:?}", other),
     }
 }
 
@@ -165,37 +156,6 @@ fn test_state_config_validation() {
 }
 
 #[test]
-fn test_state_config_builder_pattern() {
-    let config = StateConfig {
-        storage_type: StateStorageType::InMemory,
-        ttl: Duration::from_secs(2 * 60 * 60), // 2 hours
-        cleanup_interval: Duration::from_secs(5 * 60), // 5 minutes
-        max_size: Some(1000),
-        custom_storage: None,
-    };
-    assert_eq!(config.storage_type, StateStorageType::InMemory);
-    assert_eq!(config.ttl, Duration::from_secs(2 * 60 * 60));
-    assert_eq!(config.cleanup_interval, Duration::from_secs(5 * 60));
-    assert_eq!(config.max_size, Some(1000));
-}
-
-#[test]
-fn test_state_result_type() {
-    // Test Ok result
-    let ok_result: StateResult<()> = Ok(());
-    assert!(ok_result.is_ok());
-
-    // Test Err result
-    let err_result: StateResult<()> = Err(StateError::Storage("Test error".to_string()));
-    assert!(err_result.is_err());
-
-    match err_result {
-        Err(StateError::Storage(msg)) => assert_eq!(msg, "Test error"),
-        _ => assert!(false, "Expected Storage error"),
-    }
-}
-
-#[test]
 fn test_key_extractor_with_different_types() {
     // Test with integer key
     let int_extractor = CustomKeyExtractor::new(|data: &TestData| data.id.to_string());
@@ -205,7 +165,7 @@ fn test_key_extractor_with_different_types() {
         value: "test".to_string(),
     };
 
-    let key = int_extractor.extract_key(&data);
+    let key = int_extractor.extract_key(&data).unwrap();
     assert_eq!(key, "123");
 
     // Test with hash-based key
@@ -219,29 +179,9 @@ fn test_key_extractor_with_different_types() {
         format!("{:x}", hasher.finish())
     });
 
-    let key = hash_extractor.extract_key(&data);
+    let key = hash_extractor.extract_key(&data).unwrap();
     assert!(!key.is_empty());
     assert!(key.chars().all(|c| c.is_ascii_hexdigit()));
-}
-
-#[test]
-fn test_state_storage_type_enum() {
-    // Test InMemory variant
-    match StateStorageType::InMemory {
-        StateStorageType::InMemory => assert!(true),
-        StateStorageType::Custom => assert!(false, "Expected InMemory variant"),
-    }
-
-    // Test Custom variant
-    match StateStorageType::Custom {
-        StateStorageType::InMemory => assert!(false, "Expected Custom variant"),
-        StateStorageType::Custom => assert!(true),
-    }
-
-    // Test enum comparison
-    assert_eq!(StateStorageType::InMemory, StateStorageType::InMemory);
-    assert_eq!(StateStorageType::Custom, StateStorageType::Custom);
-    assert_ne!(StateStorageType::InMemory, StateStorageType::Custom);
 }
 
 #[test]
@@ -263,7 +203,7 @@ fn test_field_key_extractor_string() {
         tags: vec!["tag1".to_string(), "tag2".to_string()],
     };
     
-    assert_eq!(extractor.extract_key(&event), "user123");
+    assert_eq!(extractor.extract_key(&event).unwrap(), "user123");
 }
 
 #[test]
@@ -277,7 +217,7 @@ fn test_field_key_extractor_number() {
         tags: vec!["tag1".to_string(), "tag2".to_string()],
     };
     
-    assert_eq!(extractor.extract_key(&event), "25");
+    assert_eq!(extractor.extract_key(&event).unwrap(), "25");
 }
 
 #[test]
@@ -291,7 +231,7 @@ fn test_field_key_extractor_bool() {
         tags: vec!["tag1".to_string(), "tag2".to_string()],
     };
     
-    assert_eq!(extractor.extract_key(&event), "true");
+    assert_eq!(extractor.extract_key(&event).unwrap(), "true");
 }
 
 #[test]
@@ -305,7 +245,7 @@ fn test_field_key_extractor_null() {
         tags: vec!["tag1".to_string(), "tag2".to_string()],
     };
     
-    assert_eq!(extractor.extract_key(&event), "null");
+    assert_eq!(extractor.extract_key(&event).unwrap(), "null");
 }
 
 #[test]
@@ -320,7 +260,7 @@ fn test_field_key_extractor_array() {
     };
     
     // Should serialize the array to a JSON string
-    let result = extractor.extract_key(&event);
+    let result = extractor.extract_key(&event).unwrap();
     assert!(result.contains("tag1"));
     assert!(result.contains("tag2"));
 }
@@ -340,7 +280,7 @@ fn test_field_key_extractor_nested() {
     };
     
     // Should serialize the nested object to a JSON string
-    let result = extractor.extract_key(&nested_event);
+    let result = extractor.extract_key(&nested_event).unwrap();
     assert!(result.contains("user123"));
     assert!(result.contains("25"));
 }
@@ -356,7 +296,13 @@ fn test_field_key_extractor_missing_field() {
         tags: vec!["tag1".to_string()],
     };
     
-    assert_eq!(extractor.extract_key(&event), "missing_field_nonexistent_field");
+    // Previously returned the sentinel "missing_field_nonexistent_field", which
+    // silently funnelled every malformed event into one shared state bucket.
+    let result = extractor.extract_key(&event);
+    assert!(
+        result.is_err(),
+        "a missing key field must be reported, not turned into a sentinel key"
+    );
 }
 
 #[test]
@@ -370,7 +316,7 @@ fn test_field_key_extractor_with_some_metadata() {
         tags: vec!["tag1".to_string()],
     };
     
-    assert_eq!(extractor.extract_key(&event), "some_metadata");
+    assert_eq!(extractor.extract_key(&event).unwrap(), "some_metadata");
 }
 
 #[test]
@@ -387,7 +333,7 @@ fn test_field_key_extractor_nested_dot_notation() {
         timestamp: 1234567890,
     };
     
-    assert_eq!(extractor.extract_key(&nested_event), "user123");
+    assert_eq!(extractor.extract_key(&nested_event).unwrap(), "user123");
 }
 
 #[test]
@@ -407,7 +353,7 @@ fn test_field_key_extractor_deep_nested() {
         metadata: Some("test_metadata".to_string()),
     };
     
-    assert_eq!(extractor.extract_key(&deep_event), "25");
+    assert_eq!(extractor.extract_key(&deep_event).unwrap(), "25");
 }
 
 #[test]
@@ -424,7 +370,11 @@ fn test_field_key_extractor_nested_missing_field() {
         timestamp: 1234567890,
     };
     
-    assert_eq!(extractor.extract_key(&nested_event), "missing_field_user.nonexistent_field");
+    let result = extractor.extract_key(&nested_event);
+    assert!(
+        result.is_err(),
+        "a missing nested key field must be reported, not turned into a sentinel key"
+    );
 }
 
 #[test]
@@ -442,7 +392,31 @@ fn test_field_key_extractor_nested_complex_type() {
     };
     
     // Should serialize the array to a JSON string
-    let result = extractor.extract_key(&nested_event);
+    let result = extractor.extract_key(&nested_event).unwrap();
     assert!(result.contains("tag1"));
     assert!(result.contains("tag2"));
+}
+
+
+#[test]
+fn test_try_key_extractor_ok_and_err() {
+    // TryKeyExtractor wraps a fallible closure as a KeyExtractor — the escape
+    // hatch when deriving the key itself can fail. Previously untested in the
+    // traits suite that owns extractor coverage.
+    let extractor = TryKeyExtractor::new(|data: &TestData| {
+        if data.value.is_empty() {
+            Err(StateError::Validation("empty value has no key".to_string()))
+        } else {
+            Ok(format!("{}:{}", data.id, data.value))
+        }
+    });
+
+    let good = TestData { id: 7, value: "ok".to_string() };
+    assert_eq!(extractor.extract_key(&good).unwrap(), "7:ok");
+
+    let bad = TestData { id: 8, value: String::new() };
+    match extractor.extract_key(&bad) {
+        Err(StateError::Validation(msg)) => assert_eq!(msg, "empty value has no key"),
+        other => panic!("the closure's error must pass through unchanged, got {:?}", other),
+    }
 }

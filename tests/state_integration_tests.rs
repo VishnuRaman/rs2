@@ -216,7 +216,7 @@ async fn test_customer_order_analytics() {
         config,
         key_extractor,
         0.0f64,
-        |acc, order, state_access: StateAccess| Box::pin(async move { Ok(acc + order.amount) }),
+        |acc, order| Box::pin(async move { Ok(acc + order.amount) }),
     );
 
     let results: Vec<f64> = result_stream
@@ -387,239 +387,138 @@ async fn test_session_management() {
 
 #[tokio::test]
 async fn test_multi_stream_join() {
-    let config = StateConfigs::high_performance();
-    let user_key_extractor = CustomKeyExtractor::new(|event: &UserEvent| {
-        let key = event.user_id.clone();
-        println!("USER KEY: {}", key);
-        key
-    });
-    let order_key_extractor = CustomKeyExtractor::new(|order: &OrderEvent| {
-        let key = order.customer_id.clone();
-        println!("ORDER KEY: {}", key);
-        key
-    });
-
-    // Interleave user and order events
-    let user_events = vec![
-        UserEvent {
-            user_id: "user1".to_string(),
-            event_type: "login".to_string(),
-            timestamp: 1000,
-            data: HashMap::new(),
-        },
-        UserEvent {
-            user_id: "user1".to_string(),
-            event_type: "purchase".to_string(),
-            timestamp: 2000,
-            data: HashMap::new(),
-        },
-    ];
-    let order_events = vec![
-        OrderEvent {
-            order_id: "order1".to_string(),
-            customer_id: "user1".to_string(),
-            amount: 100.0,
-            status: "completed".to_string(),
-            timestamp: 1500,
-        },
-        OrderEvent {
-            order_id: "order2".to_string(),
-            customer_id: "user2".to_string(),
-            amount: 200.0,
-            status: "completed".to_string(),
-            timestamp: 2500,
-        },
-    ];
-
-    // Interleave the events
-    let mut interleaved = Vec::new();
-    let max_len = user_events.len().max(order_events.len());
-    for i in 0..max_len {
-        if i < user_events.len() {
-            interleaved.push((Some(user_events[i].clone()), None));
-        }
-        if i < order_events.len() {
-            interleaved.push((None, Some(order_events[i].clone())));
-        }
+    // The join is symmetric: each arriving item joins everything buffered on
+    // the OTHER side under its key within the window, so the pair set is
+    // deterministic however the two streams interleave. The old version fed
+    // events through channels with yield_now and then hedged its assertions
+    // ("at least 1", "at least one of", "If we got both results, that's
+    // great") — a test that passed on half the contract. Both feeding orders
+    // are pinned exactly here, which also pins BOTH join branches: all-lefts-
+    // first exercises only the right-arrival branch, and vice versa.
+    fn users() -> Vec<UserEvent> {
+        vec![
+            UserEvent { user_id: "user1".into(), event_type: "login".into(), timestamp: 1000, data: HashMap::new() },
+            UserEvent { user_id: "user1".into(), event_type: "purchase".into(), timestamp: 2000, data: HashMap::new() },
+        ]
     }
+    fn orders() -> Vec<OrderEvent> {
+        vec![
+            OrderEvent { order_id: "order1".into(), customer_id: "user1".into(), amount: 100.0, status: "completed".into(), timestamp: 1500 },
+            OrderEvent { order_id: "order2".into(), customer_id: "user2".into(), amount: 200.0, status: "completed".into(), timestamp: 2500 },
+        ]
+    }
+    let join_fn = |u: UserEvent, o: OrderEvent, _state: StateAccess| -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, rs2_stream::state::StateError>> + Send>> {
+        Box::pin(async move { Ok(format!("{}+{}:{}", u.event_type, o.order_id, u.user_id)) })
+    };
+    let expected = vec![
+        "login+order1:user1".to_string(),
+        "purchase+order1:user1".to_string(),
+    ];
 
-    // Split into two streams: one for users, one for orders, but yield alternately
-    let (user_tx, user_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (order_tx, order_rx) = tokio::sync::mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        for (user, order) in interleaved {
-            if let Some(u) = user {
-                user_tx.send(u).unwrap();
-            }
-            if let Some(o) = order {
-                order_tx.send(o).unwrap();
-            }
-            // Small yield to allow polling
-            tokio::task::yield_now().await;
-        }
+    // Case 1: every left is buffered before the first right arrives, so all
+    // pairs fire in the right-arrival branch.
+    let delayed_orders = futures::stream::iter(orders()).then(|o| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        o
     });
-    let user_stream = tokio_stream::wrappers::UnboundedReceiverStream::new(user_rx);
-    let order_stream = tokio_stream::wrappers::UnboundedReceiverStream::new(order_rx);
-
-    let result_stream = user_stream.stateful_join_rs2(
-        Box::pin(order_stream),
-        config,
-        user_key_extractor,
-        order_key_extractor,
-        std::time::Duration::from_secs(10),
-        |user_event: UserEvent, order_event: OrderEvent, state_access: StateAccess| {
-            println!(
-                "JOINING: user_event={:?}, order_event={:?}",
-                user_event, order_event
-            );
-            Box::pin(async move {
-                let state: UserState = if let Some(bytes) = state_access.get().await {
-                    serde_json::from_slice(&bytes).unwrap()
-                } else {
-                    UserState::default()
-                };
-                let mut new_state = state;
-                new_state.total_events += 1;
-                new_state.last_event_type = user_event.event_type.clone();
-                new_state.last_seen = user_event.timestamp;
-                *new_state
-                    .event_counts
-                    .entry(user_event.event_type.clone())
-                    .or_insert(0) += 1;
-                let bytes = serde_json::to_vec(&new_state).unwrap();
-                state_access.set(&bytes).await.unwrap();
-                Ok(format!(
-                    "User {} {} and placed order {} for ${:.2}",
-                    user_event.user_id,
-                    user_event.event_type,
-                    order_event.order_id,
-                    order_event.amount
-                ))
-            })
-        },
-    );
-
-    let results: Vec<String> = result_stream
+    let mut got: Vec<String> = futures::stream::iter(users())
+        .stateful_join_rs2(
+            Box::pin(delayed_orders),
+            StateConfigs::high_performance(),
+            CustomKeyExtractor::new(|e: &UserEvent| e.user_id.clone()),
+            CustomKeyExtractor::new(|o: &OrderEvent| o.customer_id.clone()),
+            std::time::Duration::from_secs(10),
+            join_fn,
+        )
         .collect::<Vec<_>>()
         .await
         .into_iter()
         .map(|r| r.unwrap())
         .collect();
+    got.sort();
+    assert_eq!(got, expected, "right-arrival join branch");
 
-    println!("MULTI STREAM JOIN RESULTS: {:?}", results);
-
-    // The join should produce at least one result for the matching key (user1)
-    // Since we have 2 user events and 1 matching order event, we should get at least 1 result
-    assert!(
-        results.len() >= 1,
-        "Expected at least 1 join result, got {}",
-        results.len()
-    );
-
-    // Check that we have the expected join results
-    let mut found_login_order = false;
-    let mut found_purchase_order = false;
-
-    for result in &results {
-        if result.contains("User user1 login") && result.contains("order1") {
-            found_login_order = true;
+    // Case 2: every right is buffered first; pairs fire in the left-arrival
+    // branch. The trait needs Self: Unpin + Sync, which `then`-delayed streams
+    // are not — so the delay comes from a channel fed after a sleep barrier.
+    // Deterministic, unlike the old yield_now interleave: nothing is sent on
+    // the left until the (instant) right side is fully buffered.
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        for u in users() {
+            tx.send(u).unwrap();
         }
-        if result.contains("User user1 purchase") && result.contains("order1") {
-            found_purchase_order = true;
-        }
-    }
-
-    // We should have at least one of the expected joins
-    assert!(
-        found_login_order || found_purchase_order,
-        "Expected at least one of the join results, got: {:?}",
-        results
-    );
-
-    // If we got both results, that's great
-    if results.len() == 2 {
-        assert!(
-            found_login_order,
-            "Expected 'User user1 login' join in results: {:?}",
-            results
-        );
-        assert!(
-            found_purchase_order,
-            "Expected 'User user1 purchase' join in results: {:?}",
-            results
-        );
-    }
+    });
+    let delayed_users = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
+    let mut got: Vec<String> = delayed_users
+        .stateful_join_rs2(
+            Box::pin(futures::stream::iter(orders())),
+            StateConfigs::high_performance(),
+            CustomKeyExtractor::new(|e: &UserEvent| e.user_id.clone()),
+            CustomKeyExtractor::new(|o: &OrderEvent| o.customer_id.clone()),
+            std::time::Duration::from_secs(10),
+            join_fn,
+        )
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect();
+    got.sort();
+    assert_eq!(got, expected, "left-arrival join branch");
 }
 
 #[tokio::test]
 async fn test_error_recovery_and_continuity() {
+    // The old version of this test contained no errors at all — it counted
+    // three Ok events whose type STRINGS were "error" and "recovery". This is
+    // the real contract: a closure error is yielded in-band, the stream
+    // CONTINUES, and per-key state is untouched by the failed event.
+    use rs2_stream::state::StateError;
+
     let config = StateConfigs::high_performance();
     let key_extractor = CustomKeyExtractor::new(|event: &UserEvent| event.user_id.clone());
 
     let events = vec![
-        UserEvent {
-            user_id: "user1".to_string(),
-            event_type: "login".to_string(),
-            timestamp: 1000,
-            data: HashMap::new(),
-        },
-        UserEvent {
-            user_id: "user1".to_string(),
-            event_type: "error".to_string(),
-            timestamp: 2000,
-            data: HashMap::new(),
-        },
-        UserEvent {
-            user_id: "user1".to_string(),
-            event_type: "recovery".to_string(),
-            timestamp: 3000,
-            data: HashMap::new(),
-        },
+        UserEvent { user_id: "user1".into(), event_type: "login".into(), timestamp: 1000, data: HashMap::new() },
+        UserEvent { user_id: "user1".into(), event_type: "poison".into(), timestamp: 2000, data: HashMap::new() },
+        UserEvent { user_id: "user1".into(), event_type: "recovery".into(), timestamp: 3000, data: HashMap::new() },
     ];
 
     let stream = futures::stream::iter(events);
-    let result_stream =
-        stream.stateful_map_rs2(config, key_extractor, |event, state_access: StateAccess| {
+    let results: Vec<Result<String, StateError>> = stream
+        .stateful_map_rs2(config, key_extractor, |event, state_access: StateAccess| {
             Box::pin(async move {
+                // Fail BEFORE touching state, like a real validation failure.
+                if event.event_type == "poison" {
+                    return Err(StateError::Validation("poison event".to_string()));
+                }
+
                 let state: UserState = if let Some(bytes) = state_access.get().await {
                     serde_json::from_slice(&bytes).unwrap()
                 } else {
                     UserState::default()
                 };
-
                 let mut new_state = state;
                 new_state.total_events += 1;
-                new_state.last_event_type = event.event_type.clone();
-                new_state.last_seen = event.timestamp;
-
-                *new_state
-                    .event_counts
-                    .entry(event.event_type.clone())
-                    .or_insert(0) += 1;
-
-                // Persist state
                 let bytes = serde_json::to_vec(&new_state).unwrap();
                 state_access.set(&bytes).await.unwrap();
 
-                // Return event with state info
-                Ok(format!(
-                    "Event {} for user {} (total: {})",
-                    event.event_type, event.user_id, new_state.total_events
-                ))
+                Ok(format!("{} total:{}", event.event_type, new_state.total_events))
             })
-        });
+        })
+        .collect()
+        .await;
 
-    let results: Vec<String> = result_stream
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .map(|r| r.unwrap())
-        .collect();
-
-    assert_eq!(results.len(), 3);
-    assert!(results[0].contains("Event login for user user1 (total: 1)"));
-    assert!(results[1].contains("Event error for user user1 (total: 2)"));
-    assert!(results[2].contains("Event recovery for user user1 (total: 3)"));
+    assert_eq!(results.len(), 3, "the error must not end the stream");
+    assert_eq!(results[0].as_ref().unwrap(), "login total:1");
+    assert!(results[1].is_err(), "the poison event must surface as Err");
+    assert_eq!(
+        results[2].as_ref().unwrap(),
+        "recovery total:2",
+        "state must continue from 1, unpoisoned by the failed event"
+    );
 }
 
 #[tokio::test]
@@ -679,16 +578,186 @@ async fn test_performance_under_load() {
 
     assert_eq!(results.len(), 100);
 
-    // Verify that each user has the correct number of events
-    let mut user_counts = HashMap::new();
-    for result in results {
-        if let Some(user_id) = result.split_whitespace().nth(4) {
-            *user_counts.entry(user_id.to_string()).or_insert(0) += 1;
-        }
+    // Exact per-user sequences, no string-position parsing: user i's events
+    // sit at indices i, i+10, i+20, ... and their counters must read 1..=10 —
+    // per-key isolation AND per-key ordering in one assertion.
+    for user in 0..10 {
+        let expected: Vec<String> = (1..=10)
+            .map(|n| format!("Processed test for user user_{} (count: {})", user, n))
+            .collect();
+        let actual: Vec<String> = (0..10).map(|n| results[user + n * 10].clone()).collect();
+        assert_eq!(actual, expected, "user_{} counter sequence", user);
     }
+}
 
-    // Each user should have 10 events (100 total events / 10 users)
-    for (user_id, count) in user_counts {
-        assert_eq!(count, 10, "User {} should have 10 events", user_id);
+#[tokio::test]
+async fn test_fold_accumulator_lives_in_the_configured_state_store() {
+    // The proof of the rewire: the fold's accumulator is governed by the
+    // StateConfig. With a 100ms TTL, a key idle past the TTL restarts from
+    // `initial` — the previous implementation kept accumulators in a private
+    // side HashMap, so the TTL (and max_size, and the storage backend) had no
+    // effect on fold state at all, and this test fails against it.
+    use rs2_stream::state::StateConfig;
+
+    let config = StateConfig::new().ttl(std::time::Duration::from_millis(100));
+    let key_extractor = CustomKeyExtractor::new(|e: &UserEvent| e.user_id.clone());
+
+    // Feed two quick events, wait past the TTL, feed a third.
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let ev = |t: u64| UserEvent {
+            user_id: "user1".into(),
+            event_type: "e".into(),
+            timestamp: t,
+            data: HashMap::new(),
+        };
+        tx.send(ev(1)).unwrap();
+        tx.send(ev(2)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        tx.send(ev(3)).unwrap();
+    });
+    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
+
+    let results: Vec<u64> = stream
+        .stateful_fold_rs2(config, key_extractor, 0u64, |acc, _event| {
+            Box::pin(async move { Ok(acc + 1) })
+        })
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect();
+
+    assert_eq!(
+        results,
+        vec![1, 2, 1],
+        "an accumulator idle past the TTL must expire and restart from initial"
+    );
+}
+
+#[tokio::test]
+async fn test_map_state_honours_the_config_ttl_like_fold() {
+    // stateful_map's contract is the raw-handle half of the Spark pair: the
+    // closure manages state through StateAccess against the configured store,
+    // so the config TTL applies exactly as it does to fold's managed
+    // accumulator — an idle key's state expires and get() comes back None.
+    use rs2_stream::state::StateConfig;
+
+    let config = StateConfig::new().ttl(std::time::Duration::from_millis(100));
+    let key_extractor = CustomKeyExtractor::new(|e: &UserEvent| e.user_id.clone());
+
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let ev = |t: u64| UserEvent {
+            user_id: "user1".into(),
+            event_type: "e".into(),
+            timestamp: t,
+            data: HashMap::new(),
+        };
+        tx.send(ev(1)).unwrap();
+        tx.send(ev(2)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        tx.send(ev(3)).unwrap();
+    });
+    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
+
+    let results: Vec<u64> = stream
+        .stateful_map_rs2(config, key_extractor, |_event, state_access: StateAccess| {
+            Box::pin(async move {
+                let count: u64 = state_access
+                    .get()
+                    .await
+                    .map(|b| serde_json::from_slice(&b).unwrap())
+                    .unwrap_or(0)
+                    + 1;
+                state_access
+                    .set(&serde_json::to_vec(&count).unwrap())
+                    .await
+                    .unwrap();
+                Ok(count)
+            })
+        })
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect();
+
+    assert_eq!(
+        results,
+        vec![1, 2, 1],
+        "map state idle past the TTL must expire, same contract as fold"
+    );
+}
+
+#[tokio::test]
+async fn test_typed_state_helpers_roundtrip_and_update() {
+    // get_as / set_as / update: the serde boilerplate the raw handle imposed,
+    // folded into StateAccess. The counter closure that took ~10 lines of
+    // manual get/deserialize/mutate/serialize/set is now one `update` call.
+    use rs2_stream::state::StateConfig;
+
+    let config = StateConfig::new();
+    let key_extractor = CustomKeyExtractor::new(|e: &UserEvent| e.user_id.clone());
+    let events: Vec<UserEvent> = [("u1", 1), ("u2", 2), ("u1", 3), ("u1", 4), ("u2", 5)]
+        .iter()
+        .map(|(u, t)| UserEvent {
+            user_id: u.to_string(),
+            event_type: "e".into(),
+            timestamp: *t,
+            data: HashMap::new(),
+        })
+        .collect();
+
+    let results: Vec<(String, u64)> = futures::stream::iter(events)
+        .stateful_map_rs2(config, key_extractor, |event, state: StateAccess| {
+            Box::pin(async move {
+                let count = state.update(0u64, |n| n + 1).await?;
+                Ok((event.user_id, count))
+            })
+        })
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect();
+
+    assert_eq!(
+        results,
+        vec![
+            ("u1".to_string(), 1),
+            ("u2".to_string(), 1),
+            ("u1".to_string(), 2),
+            ("u1".to_string(), 3),
+            ("u2".to_string(), 2),
+        ],
+        "update must load, transform, persist per key"
+    );
+}
+
+#[tokio::test]
+async fn test_typed_state_helpers_surface_corruption_instead_of_resetting() {
+    // Present-but-unparsable state is a real fault (corruption or an
+    // unmigrated schema change). get_as must report it, not treat it as
+    // absent — silently returning None would quietly reset state to default,
+    // destroying data with no signal.
+    use rs2_stream::state::{StateConfig, StateError};
+
+    let storage = StateConfig::new().create_storage_arc();
+    let state = StateAccess::new(storage, "k1".to_string());
+
+    // Absent: cleanly None.
+    assert!(matches!(state.get_as::<u64>().await, Ok(None)));
+
+    // Roundtrip.
+    state.set_as(&42u64).await.unwrap();
+    assert_eq!(state.get_as::<u64>().await.unwrap(), Some(42));
+
+    // Corrupt the bytes under the same key via the raw handle, then read
+    // typed: must be an error, not None, and not a default.
+    state.set(b"not json at all").await.unwrap();
+    match state.get_as::<u64>().await {
+        Err(StateError::Serialization(_)) => {}
+        other => panic!("corrupted state must surface as Serialization error, got {:?}", other.map(|v| v)),
     }
 }

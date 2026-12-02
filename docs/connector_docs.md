@@ -472,12 +472,12 @@ impl StreamConnector<String> for MyQueueConnector {
         })
     }
 
-    async fn health_check(&self) -> Result<bool, Self::Error> {
-        // In a real implementation, you would check the health of your connection
+    async fn health_check(&self) -> Result<HealthStatus, Self::Error> {
+        // Report an unreachable backend as `Ok(unhealthy)` with the reason;
+        // keep `Err` for a check that could not run at all.
+        let started = std::time::Instant::now();
         println!("Checking health of connection to {}", self.connection_string);
-        
-        // For this example, we'll just return true
-        Ok(true)
+        Ok(HealthStatus::healthy(started.elapsed()))
     }
 
     async fn metadata(&self) -> Result<Self::Metadata, Self::Error> {

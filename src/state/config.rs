@@ -12,6 +12,17 @@ pub struct StateConfig {
     pub cleanup_interval: Duration,
     pub max_size: Option<usize>,
     pub custom_storage: Option<Arc<dyn StateStorage + Send + Sync>>,
+    /// Separates this operator's state from any other operator using the same
+    /// store.
+    ///
+    /// Irrelevant with the default in-memory storage, where every operator
+    /// gets a private store. It matters with [`with_custom_storage`]: the
+    /// backend is then shared, and two operators of the same kind keyed by the
+    /// same field (two folds over `user_id`, say) would read and overwrite each
+    /// other's state. Give each one a distinct namespace.
+    ///
+    /// [`with_custom_storage`]: StateConfig::with_custom_storage
+    pub namespace: Option<String>,
 }
 
 impl std::fmt::Debug for StateConfig {
@@ -21,6 +32,7 @@ impl std::fmt::Debug for StateConfig {
             .field("ttl", &self.ttl)
             .field("cleanup_interval", &self.cleanup_interval)
             .field("max_size", &self.max_size)
+            .field("namespace", &self.namespace)
             .field(
                 "custom_storage",
                 &if self.custom_storage.is_some() {
@@ -41,6 +53,7 @@ impl Default for StateConfig {
             cleanup_interval: Duration::from_secs(5 * 60), // 5 minutes
             max_size: None,
             custom_storage: None,
+            namespace: None,
         }
     }
 }
@@ -75,22 +88,57 @@ impl StateConfig {
         self
     }
 
+    /// Name this operator's slice of a shared store. See [`StateConfig::namespace`].
+    pub fn namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.namespace = Some(namespace.into());
+        self
+    }
+
+    /// Raise `ttl` to at least `duration`.
+    ///
+    /// Used by operators whose own duration (a dedup TTL, a session timeout, a
+    /// throttle window) must outlive the store's: the record that says "seen
+    /// at T" cannot be allowed to expire before the period it governs, or a
+    /// seven-day dedup forgets after the store's 24 hours.
+    pub(crate) fn with_min_ttl(mut self, duration: Duration) -> Self {
+        if self.ttl < duration {
+            self.ttl = duration;
+        }
+        self
+    }
+
     /// Set a custom storage backend
+    ///
+    /// The backend is used as-is: `ttl`, `max_size` and `cleanup_interval` on
+    /// this config apply only to the built-in in-memory store, so expiry and
+    /// bounds are the custom backend's own responsibility.
     pub fn with_custom_storage(mut self, storage: Arc<dyn StateStorage + Send + Sync>) -> Self {
         self.custom_storage = Some(storage);
         self.storage_type = StateStorageType::Custom;
         self
     }
 
+    /// Build the in-memory store this configuration describes, as its
+    /// concrete type.
+    ///
+    /// `create_storage` and `create_storage_arc` return trait objects, which
+    /// hide `InMemoryState::len` / `allocated_len`; use this when you want to
+    /// inspect the store. It is also the single place `ttl`, `cleanup_interval`
+    /// and `max_size` are applied, so the two cannot drift apart.
+    pub fn create_in_memory(&self) -> InMemoryState {
+        let mut storage =
+            InMemoryState::new(self.ttl).with_cleanup_interval(self.cleanup_interval);
+        if let Some(max_size) = self.max_size {
+            storage = storage.with_max_size(max_size);
+        }
+        storage
+    }
+
     /// Create a storage instance from this configuration
     pub fn create_storage(&self) -> Box<dyn StateStorage + Send + Sync> {
         match self.storage_type {
             StateStorageType::InMemory => {
-                let mut storage = InMemoryState::new(self.ttl);
-                if let Some(max_size) = self.max_size {
-                    storage = storage.with_max_size(max_size);
-                }
-                Box::new(storage)
+                Box::new(self.create_in_memory())
             }
             StateStorageType::Custom => {
                 if let Some(ref custom_storage) = self.custom_storage {
@@ -100,11 +148,7 @@ impl StateConfig {
                     Box::new(ArcStorageWrapper(cloned_storage))
                 } else {
                     // Fallback to in-memory if no custom storage is provided
-                    let mut storage = InMemoryState::new(self.ttl);
-                    if let Some(max_size) = self.max_size {
-                        storage = storage.with_max_size(max_size);
-                    }
-                    Box::new(storage)
+                    Box::new(self.create_in_memory())
                 }
             }
         }
@@ -114,11 +158,7 @@ impl StateConfig {
     pub fn create_storage_arc(&self) -> Arc<dyn StateStorage + Send + Sync> {
         match self.storage_type {
             StateStorageType::InMemory => {
-                let mut storage = InMemoryState::new(self.ttl);
-                if let Some(max_size) = self.max_size {
-                    storage = storage.with_max_size(max_size);
-                }
-                Arc::new(storage)
+                Arc::new(self.create_in_memory())
             }
             StateStorageType::Custom => {
                 if let Some(ref custom_storage) = self.custom_storage {
@@ -126,11 +166,7 @@ impl StateConfig {
                     custom_storage.clone()
                 } else {
                     // Fallback to in-memory if no custom storage is provided
-                    let mut storage = InMemoryState::new(self.ttl);
-                    if let Some(max_size) = self.max_size {
-                        storage = storage.with_max_size(max_size);
-                    }
-                    Arc::new(storage)
+                    Arc::new(self.create_in_memory())
                 }
             }
         }
@@ -148,6 +184,15 @@ impl StateConfig {
 
         if self.cleanup_interval > self.ttl {
             return Err("Cleanup interval should be less than or equal to TTL".to_string());
+        }
+
+        // `Custom` with no storage supplied would silently fall back to
+        // InMemory in create_storage — the caller asked for their backend and
+        // got a different one with no signal. Reject it here instead.
+        if matches!(self.storage_type, StateStorageType::Custom) && self.custom_storage.is_none() {
+            return Err(
+                "storage_type is Custom but no custom_storage was provided".to_string(),
+            );
         }
 
         if let Some(max_size) = self.max_size {

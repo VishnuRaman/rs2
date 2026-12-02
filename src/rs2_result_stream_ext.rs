@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::time::sleep;
 
 use crate::error::RetryPolicy;
-use crate::{bracket_case, rate_limit_backpressure, ExitCase, RS2Stream};
+use crate::{bracket_case, rate_limit_backpressure, try_bracket_case, ExitCase, RS2Stream};
 
 /// Extension trait for streams containing Result types
 pub trait RS2ResultStreamExt<T: Send + 'static, E: Send + 'static>:
@@ -227,34 +227,123 @@ pub trait RS2ResultStreamExt<T: Send + 'static, E: Send + 'static>:
         }.boxed()
     }
 
-    /// Apply back-pressure-aware rate limiting via bounded channel
-    fn rate_limit_backpressure_rs2(self, capacity: usize) -> RS2Stream<Result<T, E>>
+    /// Limit throughput to at most `items` per `per`, blocking — never
+    /// dropping. See [`rate_limit_backpressure`].
+    fn rate_limit_backpressure_rs2(self, items: usize, per: Duration) -> RS2Stream<Result<T, E>>
     where
         T: Send + 'static,
         E: Send + 'static,
     {
-        rate_limit_backpressure(self.boxed(), capacity)
+        rate_limit_backpressure(self.boxed(), items, per)
     }
 
-    /// BracketCase with exit case semantics for streams of Result<O,E>
-    fn bracket_case_rs2<A, St, FAcq, FUse, FRel, R>(
+    /// Run THIS stream between acquiring and releasing a resource, with the
+    /// exit case reported to `release`.
+    ///
+    /// `acquire` runs first; then the receiver stream is consumed; `release`
+    /// runs when it ends, told how: [`ExitCase::Completed`] when the stream
+    /// ran out, [`ExitCase::Canceled`] when the consumer dropped it early.
+    /// In-band `Err` items are data, not stream failure — they pass through
+    /// and do not affect the exit case (see [`ExitCase`]).
+    ///
+    /// The resource is held for the stream's lifetime but not handed to it;
+    /// when the stream needs the resource to be built, use the free function
+    /// [`bracket_case`], whose `use_fn` receives it.
+    ///
+    /// This method previously took a `use_fn` and silently discarded its
+    /// receiver. The old three-argument form no longer compiles, so no caller
+    /// can be migrated silently.
+    fn bracket_case_rs2<A, FAcq, FRel, R>(
         self,
         acquire: FAcq,
-        use_fn: FUse,
         release: FRel,
     ) -> RS2Stream<Result<T, E>>
     where
         FAcq: Future<Output = A> + Send + 'static,
-        FUse: FnOnce(A) -> St + Send + 'static,
-        St: Stream<Item = Result<T, E>> + Send + 'static,
         FRel: FnOnce(A, ExitCase<E>) -> R + Send + 'static,
         R: Future<Output = ()> + Send + 'static,
         T: Send + 'static,
         E: Clone + Send + 'static,
         A: Clone + Send + 'static,
     {
-        bracket_case(acquire, use_fn, release)
+        let s = self;
+        bracket_case(acquire, move |_resource| s, release)
     }
+    /// Like [`Self::bracket_case_rs2`], but an `Err` item terminates the stream
+    ///
+    /// The receiver runs between `acquire` and `release`; consumption stops at
+    /// the first `Err`, that `Err` is emitted as the final item, and `release`
+    /// is told [`ExitCase::Errored`] with the error. A stream that runs out
+    /// cleanly releases with [`ExitCase::Completed`]; a consumer that walks
+    /// away releases with [`ExitCase::Canceled`].
+    ///
+    /// This is the failing-stream reading of `Err` — FS2's `bracketCase` on a
+    /// stream that raises. [`Self::bracket_case_rs2`] is the other reading,
+    /// where `Err` items are data and pass through without ending the stream.
+    fn try_bracket_case_rs2<A, FAcq, FRel, R>(
+        self,
+        acquire: FAcq,
+        release: FRel,
+    ) -> RS2Stream<Result<T, E>>
+    where
+        FAcq: Future<Output = A> + Send + 'static,
+        FRel: FnOnce(A, ExitCase<E>) -> R + Send + 'static,
+        R: Future<Output = ()> + Send + 'static,
+        T: Send + 'static,
+        E: Clone + Send + 'static,
+        A: Clone + Send + 'static,
+    {
+        let s = self;
+        try_bracket_case(acquire, move |_resource| s, release)
+    }
+
+    /// Replace the stream with `h(e)` on the first `Err`, terminating the source
+    ///
+    /// FS2's `handleErrorWith`. The source stops at the first error — that is
+    /// what makes this different from [`RS2ResultStreamExt::on_error_resume_next_rs2`],
+    /// which keeps consuming the source and recovers each error individually.
+    fn handle_error_with_rs2<F>(self, mut h: F) -> RS2Stream<T>
+    where
+        F: FnMut(E) -> RS2Stream<T> + Send + 'static,
+    {
+        let mut stream = self;
+        stream! {
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(value) => yield value,
+                    Err(e) => {
+                        // Source terminates here; the handler takes over.
+                        let mut recovery = h(e);
+                        while let Some(v) = recovery.next().await {
+                            yield v;
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        .boxed()
+    }
+
+    /// Emit `Ok` values until the first `Err`, emit that, then stop
+    ///
+    /// FS2's `attempt`. RS2 streams already carry errors in-band, so the value
+    /// here is the short-circuiting: everything after the first error is
+    /// discarded rather than passed through.
+    fn attempt_rs2(self) -> RS2Stream<Result<T, E>> {
+        let mut stream = self;
+        stream! {
+            while let Some(item) = stream.next().await {
+                let is_err = item.is_err();
+                yield item;
+                if is_err {
+                    return;
+                }
+            }
+        }
+        .boxed()
+    }
+
 }
 
 impl<T, E, S> RS2ResultStreamExt<T, E> for S
@@ -263,4 +352,5 @@ where
     T: Send + 'static,
     E: Send + 'static,
 {
+
 }

@@ -58,6 +58,8 @@ async fn main() {
     ];
 
     // Example 1: Simple aggregation with custom config
+    // user1: 100 + 50 + 200 = 350 across 3 transactions
+    // user2: 75 + 150 = 225 across 2
     println!("1. Simple Transaction Aggregation:");
     let custom_config = StateConfig::new();
 
@@ -70,31 +72,17 @@ async fn main() {
             categories: HashMap::new(),
             last_transaction: 0,
         },
-        |acc, transaction, state_access| {
+        // The accumulator is loaded from and persisted to the configured
+        // state store by the reduce itself — the closure only transforms it.
+        |mut state, transaction| {
             Box::pin(async move {
-                // Get current state
-                let mut state = if let Some(bytes) = state_access.get().await {
-                    serde_json::from_slice(&bytes).unwrap_or(acc.clone())
-                } else {
-                    acc.clone()
-                };
-
-                // Update aggregation
                 state.total_spent += transaction.amount;
                 state.transaction_count += 1;
                 state.last_transaction = transaction.timestamp;
-
-                // Update category spending
                 *state
                     .categories
                     .entry(transaction.category.clone())
                     .or_insert(0.0) += transaction.amount;
-
-                // Persist state
-                let bytes = serde_json::to_vec(&state).unwrap();
-                state_access.set(&bytes).await.unwrap();
-
-                // Return updated aggregation
                 Ok(state)
             })
         },
@@ -126,16 +114,8 @@ async fn main() {
         session_config,
         CustomKeyExtractor::new(|tx: &Transaction| "global_analytics".to_string()),
         HashMap::<String, f64>::new(),
-        |acc, transaction, state_access| {
+        |mut analytics, transaction| {
             Box::pin(async move {
-                // Get current analytics state
-                let mut analytics = if let Some(bytes) = state_access.get().await {
-                    serde_json::from_slice(&bytes).unwrap_or(acc.clone())
-                } else {
-                    acc.clone()
-                };
-
-                // Update global analytics
                 *analytics.entry("total_revenue".to_string()).or_insert(0.0) += transaction.amount;
                 *analytics
                     .entry("total_transactions".to_string())
@@ -143,11 +123,6 @@ async fn main() {
                 *analytics
                     .entry(format!("category_{}", transaction.category))
                     .or_insert(0.0) += transaction.amount;
-
-                // Persist analytics state
-                let bytes = serde_json::to_vec(&analytics).unwrap();
-                state_access.set(&bytes).await.unwrap();
-
                 Ok(analytics)
             })
         },
@@ -179,28 +154,13 @@ async fn main() {
         fraud_config,
         CustomKeyExtractor::new(|tx: &Transaction| tx.user_id.clone()),
         (0.0, 0u64, false), // (total_amount, count, flagged)
-        |acc, transaction, state_access| {
+        |mut fraud_state, transaction| {
             Box::pin(async move {
-                // Get current fraud state
-                let mut fraud_state = if let Some(bytes) = state_access.get().await {
-                    serde_json::from_slice(&bytes).unwrap_or(acc.clone())
-                } else {
-                    acc.clone()
-                };
-
-                // Update fraud metrics
                 fraud_state.0 += transaction.amount;
                 fraud_state.1 += 1;
-
-                // Flag if suspicious activity detected
-                if fraud_state.0 > 500.0 || fraud_state.1 > 10 {
+                if fraud_state.0 > 400.0 || transaction.amount > 150.0 {
                     fraud_state.2 = true;
                 }
-
-                // Persist fraud state
-                let bytes = serde_json::to_vec(&fraud_state).unwrap();
-                state_access.set(&bytes).await.unwrap();
-
                 Ok(fraud_state)
             })
         },

@@ -5,7 +5,15 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// Common configuration for all connectors
+/// Common configuration options for connector implementations.
+///
+/// RS2 does not interpret these itself — they are here for connector authors to
+/// embed in their own `Config` type and honour. `KafkaConnector` carries its own
+/// equivalents on [`crate::connectors::kafka_connector::KafkaConfig`] instead,
+/// so nothing in RS2 reads this struct.
+///
+/// `examples/connector_custom.rs` is the reference implementation: it honours
+/// every field here, so the contract is demonstrated rather than only asserted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommonConfig {
     /// Batch size for processing
@@ -54,8 +62,16 @@ where
         config: Self::Config,
     ) -> Result<Self::Metadata, Self::Error>;
 
-    /// Check if the connector is healthy
-    async fn health_check(&self) -> Result<bool, Self::Error>;
+    /// Check whether the connector can reach its backing system.
+    ///
+    /// An unreachable backend is a *result*, not an error: return
+    /// `Ok(HealthStatus::unhealthy(..))` for it, and reserve `Err` for failures
+    /// that prevent the check from running at all (bad configuration, a client
+    /// that cannot be constructed).
+    ///
+    /// This returned a bare `bool` before, which threw away the reason — the
+    /// one thing an operator needs when a connector reports itself down.
+    async fn health_check(&self) -> Result<HealthStatus, Self::Error>;
 
     /// Get connector metadata
     async fn metadata(&self) -> Result<Self::Metadata, Self::Error>;
@@ -87,21 +103,36 @@ where
     >;
 }
 
-/// Health status for connectors
+/// The outcome of [`StreamConnector::health_check`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthStatus {
+    /// Whether the backing system answered.
     pub healthy: bool,
+    /// Why, when `healthy` is false. Empty on success.
     pub message: String,
-    pub last_check: Duration,
+    /// How long the check itself took.
+    ///
+    /// This was `last_check`, typed as a `Duration` — a name that reads as a
+    /// timestamp on a type that cannot hold one. Nothing ever set it.
+    pub latency: Duration,
 }
 
-/// Connection statistics
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConnectionStats {
-    pub messages_sent: u64,
-    pub messages_received: u64,
-    pub bytes_sent: u64,
-    pub bytes_received: u64,
-    pub errors: u64,
-    pub uptime: Duration,
+impl HealthStatus {
+    /// The backend answered.
+    pub fn healthy(latency: Duration) -> Self {
+        Self {
+            healthy: true,
+            message: String::new(),
+            latency,
+        }
+    }
+
+    /// The backend did not answer, for the stated reason.
+    pub fn unhealthy(message: impl Into<String>, latency: Duration) -> Self {
+        Self {
+            healthy: false,
+            message: message.into(),
+            latency,
+        }
+    }
 }

@@ -144,29 +144,29 @@ fn generate_user_events() -> Vec<UserEvent> {
 // Key extractors for different stateful operations
 struct UserIdExtractor;
 impl KeyExtractor<UserEvent> for UserIdExtractor {
-    fn extract_key(&self, event: &UserEvent) -> String {
-        event.user_id.clone()
+    fn extract_key(&self, event: &UserEvent) -> Result<String, StateError> {
+        Ok(event.user_id.clone())
     }
 }
 
 struct SessionIdExtractor;
 impl KeyExtractor<UserEvent> for SessionIdExtractor {
-    fn extract_key(&self, event: &UserEvent) -> String {
-        event.session_id.clone()
+    fn extract_key(&self, event: &UserEvent) -> Result<String, StateError> {
+        Ok(event.session_id.clone())
     }
 }
 
 struct PageUrlExtractor;
 impl KeyExtractor<UserEvent> for PageUrlExtractor {
-    fn extract_key(&self, event: &UserEvent) -> String {
-        event.page_url.clone()
+    fn extract_key(&self, event: &UserEvent) -> Result<String, StateError> {
+        Ok(event.page_url.clone())
     }
 }
 
 struct EventTypeExtractor;
 impl KeyExtractor<UserEvent> for EventTypeExtractor {
-    fn extract_key(&self, event: &UserEvent) -> String {
-        event.event_type.clone()
+    fn extract_key(&self, event: &UserEvent) -> Result<String, StateError> {
+        Ok(event.event_type.clone())
     }
 }
 
@@ -241,7 +241,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 favorite_pages: Vec::new(),
                 event_counts: HashMap::new(),
             },
-            |mut metrics, event, _state_access| {
+            |mut metrics, event| {
                 Box::pin(async move {
                     metrics.user_id = event.user_id.clone();
                     metrics.last_seen = event.timestamp;
@@ -260,7 +260,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await;
     let user_metrics: Vec<UserMetrics> = user_metrics_results.into_iter().filter_map(Result::ok).collect();
 
-    println!("   ✅ Generated metrics for {} users", user_metrics.len());
+    // `stateful_reduce_rs2` emits the running value after every event, so
+    // `user_metrics.len()` is the number of updates, not the number of users.
+    let unique_users: std::collections::HashSet<&str> =
+        events.iter().map(|e| e.user_id.as_str()).collect();
+    println!(
+        "   ✅ {} metric updates across {} users",
+        user_metrics.len(),
+        unique_users.len()
+    );
     
     // Show some sample metrics
     for metrics in user_metrics.iter().take(3) {
@@ -307,7 +315,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n4️⃣ Event Pattern Detection");
     println!("--------------------------");
     
-    let patterns_results: Vec<Result<Option<String>, StateError>> = stream_from_vec(events.clone())
+    let patterns_results: Vec<Result<String, StateError>> = stream_from_vec(events.clone())
         .stateful_pattern_rs2(
             state_config.clone(),
             UserIdExtractor,
@@ -333,11 +341,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .collect()
         .await;
-    let patterns: Vec<Option<String>> = patterns_results.into_iter().filter_map(Result::ok).collect();
-
-    let detected_patterns: Vec<String> = patterns.into_iter()
-        .filter_map(|p| p)
-        .collect();
+    // Items are plain `String` now: `f` returning `None` means "no pattern
+    // here", which is simply not emitted.
+    let detected_patterns: Vec<String> =
+        patterns_results.into_iter().filter_map(Result::ok).collect();
     
     println!("   ✅ Detected {} interesting patterns", detected_patterns.len());
     for pattern in detected_patterns.iter().take(3) {
@@ -363,7 +370,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await;
     let filtered_errors: Vec<UserEvent> = error_alerts_results.into_iter().filter_map(Result::ok).collect();
     let error_alerts: Vec<Result<UserEvent, StateError>> = stream_from_vec(filtered_errors)
-        .stateful_throttle_rs2(
+        .stateful_throttle_drop_rs2(
             state_config.clone(),
             UserIdExtractor,
             5,
@@ -382,7 +389,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let real_time_metrics_results: Vec<Result<RealTimeMetrics, StateError>> = stream_from_vec(events.clone())
         .stateful_window_rs2(
             state_config.clone(),
-            UserIdExtractor,
+            // One global window. Windows are built PER KEY, and no single user
+            // has anywhere near 50 events, so keying this by user (as the
+            // example used to) never completed a window and produced nothing.
+            rs2_stream::state::CustomKeyExtractor::new(|_: &UserEvent| "all".to_string()),
             50, // Process in windows of 50 events
             |window_events, _state_access| {
                 Box::pin(async move {
@@ -447,7 +457,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let deduplicated_events_results: Vec<Result<UserEvent, StateError>> = stream_from_vec(events.clone())
         .stateful_deduplicate_rs2(
             state_config.clone(),
-            UserIdExtractor,
+            // Deduplicate on the event's identity. Keying by user id alone
+            // (as this example used to) treats every later event from a user
+            // as a "duplicate" and silently drops ~90% of distinct events.
+            rs2_stream::state::CustomKeyExtractor::new(|e: &UserEvent| {
+                format!("{}:{}:{}", e.user_id, e.timestamp, e.event_type)
+            }),
             Duration::from_secs(60), // 1 minute TTL for deduplication
             |event| event,
         )
@@ -492,7 +507,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .filter(|e| e.event_type == "form_submit")
                         .count();
                     let mut alerts = Vec::new();
-                    if error_count >= 3 {
+                    // Thresholds the sample data can actually reach: the
+                    // generator produces at most two of each per user.
+                    if error_count >= 2 {
                         alerts.push(Alert {
                             alert_type: "High Error Rate".to_string(),
                             message: format!("User {} has {} errors", user_id, error_count),
@@ -504,7 +521,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             user_id: Some(user_id.clone()),
                         });
                     }
-                    if form_submit_count >= 5 {
+                    if form_submit_count >= 2 {
                         alerts.push(Alert {
                             alert_type: "High Engagement".to_string(),
                             message: format!("User {} submitted {} forms", user_id, form_submit_count),
@@ -538,7 +555,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n📊 Analytics Pipeline Summary");
     println!("============================");
     println!("Total Events Processed:     {}", events.len());
-    println!("Unique Users:               {}", user_metrics.len());
+    println!("Unique Users:               {}", unique_users.len());
     println!("Pages Analyzed:             {}", page_analytics.len());
     println!("Patterns Detected:          {}", detected_patterns.len());
     println!("Error Events Monitored:     {}", error_alerts.len());
@@ -552,7 +569,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("• Real-time page analytics with grouping");
     println!("• Event pattern detection for insights");
     println!("• Error rate monitoring with throttling");
-    println!("• Real-time metrics with sliding windows");
+    println!("• Real-time metrics with tumbling windows");
     println!("• Event deduplication to prevent duplicates");
     println!("• Complex analytics pipeline with multiple stateful operations");
 

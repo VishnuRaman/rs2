@@ -49,8 +49,14 @@ fn main() {
             println!("  Operation {}: {}", id, result);
         }
 
-        // Alternative using timeout_rs2
-        println!("\n=== 2. Using timeout_rs2 ===");
+        // timeout_rs2 is NOT a drop-in alternative to the per-operation timeout
+        // above. It is a watchdog on the gap between elements: when the gap
+        // exceeds the limit it emits `Err(Timeout)` and keeps waiting, so the
+        // slow operation is not cancelled and its result still arrives later.
+        // Expect three results below for two operations — success, a timeout,
+        // then the late success. To bound (and cancel) one operation, use
+        // `tokio::time::timeout` inside `eval_map_rs2`, as in section 1.
+        println!("\n=== 2. Using timeout_rs2 (a gap watchdog, not a cancel) ===");
 
         let operations = from_iter(vec![
             (1, 50),  // Fast operation (50ms)
@@ -92,6 +98,7 @@ fn main() {
             Duration::from_millis(100 * (throttled.len() as u64 - 1))
         );
         println!("Elements: {:?}", throttled);
+        assert_eq!(throttled, (0..10).collect::<Vec<_>>(), "throttle must not drop items");
 
         println!("\n=== 4. Debounce Example ===");
 
@@ -127,6 +134,8 @@ fn main() {
         println!("\nDebounced stream collected in {:?}", elapsed);
         println!("Original events: a, b, c, d, e, f");
         println!("Debounced events (expected 'd' and 'f'): {:?}", debounced);
+        // Only the last event of each burst survives the quiet period.
+        assert_eq!(debounced, vec!["d", "f"]);
 
         println!("\n=== 5. Sample Example ===");
 
