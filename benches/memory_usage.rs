@@ -3,13 +3,6 @@ use rs2_stream::rs2::*;
 use std::time::Duration;
 use tokio::runtime::Runtime;
 
-// Helper to get current memory usage (simplified)
-fn get_memory_usage() -> usize {
-    // In a real benchmark, you'd use a proper memory profiling tool
-    // This is a placeholder
-    0
-}
-
 fn bench_memory_efficiency(c: &mut Criterion) {
     let rt = Runtime::new().unwrap();
 
@@ -17,17 +10,23 @@ fn bench_memory_efficiency(c: &mut Criterion) {
 
     for size in [10_000, 100_000, 1_000_000].iter() {
         group.bench_with_input(BenchmarkId::new("large_objects", size), size, |b, &size| {
-            b.to_async(&rt).iter(|| async {
-                let large_strings: Vec<String> = (0..size)
-                    .map(|i| format!("Large string data {}: {}", i, "x".repeat(100)))
-                    .collect();
-
-                let result = from_iter(large_strings)
-                    .map_rs2(|s| black_box(s.len()))
-                    .fold_rs2(0usize, |acc, len| async move { acc + len })
-                    .await;
-                black_box(result)
-            });
+            // Build the payload once and clone it in the untimed setup: building
+            // a million strings inside the timed closure made this a benchmark
+            // of `format!`, not of the stream.
+            let large_strings: Vec<String> = (0..size)
+                .map(|i| format!("Large string data {}: {}", i, "x".repeat(100)))
+                .collect();
+            b.to_async(&rt).iter_batched(
+                || large_strings.clone(),
+                |data| async move {
+                    let result = from_iter(data)
+                        .map_rs2(|s| black_box(s.len()))
+                        .fold_rs2(0usize, |acc, len| async move { acc + len })
+                        .await;
+                    black_box(result)
+                },
+                criterion::BatchSize::LargeInput,
+            );
         });
 
         group.bench_with_input(

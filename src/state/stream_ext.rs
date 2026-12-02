@@ -10,6 +10,40 @@ use crate::state::traits::KeyExtractor;
 use crate::state::{StateConfig, StateError, StateStorage};
 
 // Memory management constants
+/// A duration in whole milliseconds, saturating instead of wrapping.
+///
+/// `as_millis()` is a `u128`; an `as u64` cast keeps only the low 64 bits, so
+/// `Duration::MAX` ("forever") silently became an arbitrary short period.
+fn saturating_millis(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Storage key for state an operator owns itself (as opposed to state it
+/// hands to user code through `StateAccess`).
+///
+/// Operators used to store this under the bare extracted key. With the default
+/// in-memory config that was harmless — every operator gets a private store —
+/// but a custom backend is shared, so a fold and a reduce (or a dedup and a
+/// session) keyed by the same field read and overwrote each other's bytes.
+///
+/// The operator kind separates a fold from a dedup. [`StateConfig::namespace`]
+/// separates two operators of the *same* kind sharing one store.
+fn operator_key(operator: &str, namespace: Option<&str>, key: &str) -> String {
+    match namespace {
+        Some(ns) => format!("__rs2:{operator}:{ns}:{key}"),
+        None => format!("__rs2:{operator}:{key}"),
+    }
+}
+
+/// Whether a group that started at `group_start` has outlived `timeout`.
+///
+/// Saturating, because the two timestamps come from the wall clock at
+/// different moments: if the clock steps backwards `now` is *before*
+/// `group_start`, and a plain subtraction underflowed and panicked.
+fn group_timed_out(now: u64, group_start: u64, timeout: u64) -> bool {
+    now.saturating_sub(group_start) > timeout
+}
+
 const MAX_HASHMAP_KEYS: usize = 10_000;
 const MAX_GROUP_SIZE: usize = 10_000; // Max items per group
 const MAX_PATTERN_SIZE: usize = 1_000; // Max items per pattern
@@ -82,7 +116,18 @@ fn evict_oldest_entries<V>(
     recency: &mut KeyRecency,
     max_keys: usize,
 ) -> usize {
-    let mut removed = 0;
+    take_oldest_entries(map, recency, max_keys).len()
+}
+
+/// Like [`evict_oldest_entries`], but hands back what it removed so the caller
+/// can still act on it. Buffered user data must go through this one: evicting
+/// it without a trace is silent data loss.
+fn take_oldest_entries<V>(
+    map: &mut HashMap<String, V>,
+    recency: &mut KeyRecency,
+    max_keys: usize,
+) -> Vec<(String, V)> {
+    let mut removed = Vec::new();
 
     for attempt in 0..2 {
         if map.len() <= max_keys {
@@ -94,8 +139,8 @@ fn evict_oldest_entries<V>(
         }
         let excess = map.len() - max_keys;
         for key in recency.least_recent(excess) {
-            if map.remove(&key).is_some() {
-                removed += 1;
+            if let Some(value) = map.remove(&key) {
+                removed.push((key.clone(), value));
             }
             recency.forget(&key);
         }
@@ -274,6 +319,21 @@ where
     /// `StateAccess` handed to the closure wrote to a DIFFERENT state world
     /// than the fold read. The closure no longer receives a `StateAccess` for
     /// that reason — the machinery owns the state now.
+    ///
+    /// # Memory
+    ///
+    /// One accumulator is kept per distinct key until its `ttl` lapses, and
+    /// the default config sets no `max_size`, so state grows with key
+    /// cardinality — the same contract as keyed state in Spark or Flink. That
+    /// is deliberate: a hidden cap would evict *live* accumulators and silently
+    /// restart their folds from `initial`. For high-cardinality keys (session
+    /// or request ids) set a `ttl` that matches how long a key stays active,
+    /// and a `max_size` only if losing the oldest accumulators is acceptable.
+    /// With a custom backend, `ttl` and `max_size` are the backend's concern
+    /// (see [`StateConfig::with_custom_storage`]).
+    ///
+    /// Two folds sharing one custom store need distinct
+    /// [`StateConfig::namespace`]s, or they share an accumulator.
     fn stateful_fold_rs2<F, R>(
         self,
         config: StateConfig,
@@ -293,6 +353,7 @@ where
         R: Send + Sync + Clone + Serialize + for<'de> Deserialize<'de> + 'static,
         Self: Sized,
     {
+        let namespace = config.namespace.clone();
         let storage = config.create_storage_arc();
 
         Box::pin(stream! {
@@ -305,7 +366,7 @@ where
                     Err(e) => { yield Err(e); continue; }
                 };
 
-                let state_access = StateAccess::new(storage.clone(), key);
+                let state_access = StateAccess::new(storage.clone(), operator_key("fold", namespace.as_deref(), &key));
                 let acc: R = match state_access.get().await {
                     Some(bytes) => match serde_json::from_slice(&bytes) {
                         Ok(acc) => acc,
@@ -320,6 +381,15 @@ where
                             Ok(bytes) => bytes,
                             Err(e) => { yield Err(StateError::Serialization(e)); continue; }
                         };
+                        // Only persist what can be read back. JSON has no NaN
+                        // or infinity — serde_json writes them as `null`, which
+                        // then fails to load as a float on every later event,
+                        // wedging the key until its TTL. Rejecting the value
+                        // here keeps the previous, good state instead.
+                        if let Err(e) = serde_json::from_slice::<R>(&bytes) {
+                            yield Err(StateError::Serialization(e));
+                            continue;
+                        }
                         if let Err(e) = state_access.set(&bytes).await {
                             yield Err(StateError::Storage(e.to_string()));
                             continue;
@@ -355,6 +425,7 @@ where
         R: Send + Sync + Clone + Serialize + for<'de> Deserialize<'de> + 'static,
         Self: Sized,
     {
+        let namespace = config.namespace.clone();
         let storage = config.create_storage_arc();
 
         Box::pin(stream! {
@@ -367,7 +438,7 @@ where
                     Err(e) => { yield Err(e); continue; }
                 };
 
-                let state_access = StateAccess::new(storage.clone(), key);
+                let state_access = StateAccess::new(storage.clone(), operator_key("reduce", namespace.as_deref(), &key));
                 let acc: R = match state_access.get().await {
                     Some(bytes) => match serde_json::from_slice(&bytes) {
                         Ok(acc) => acc,
@@ -382,6 +453,15 @@ where
                             Ok(bytes) => bytes,
                             Err(e) => { yield Err(StateError::Serialization(e)); continue; }
                         };
+                        // Only persist what can be read back. JSON has no NaN
+                        // or infinity — serde_json writes them as `null`, which
+                        // then fails to load as a float on every later event,
+                        // wedging the key until its TTL. Rejecting the value
+                        // here keeps the previous, good state instead.
+                        if let Err(e) = serde_json::from_slice::<R>(&bytes) {
+                            yield Err(StateError::Serialization(e));
+                            continue;
+                        }
                         if let Err(e) = state_access.set(&bytes).await {
                             yield Err(StateError::Storage(e.to_string()));
                             continue;
@@ -441,7 +521,7 @@ where
         Self: Sized,
     {
         let storage = config.create_storage_arc();
-        let timeout_ms = group_timeout.map(|d| d.as_millis() as u64);
+        let timeout_ms = group_timeout.map(saturating_millis);
         let max_group_size = max_group_size.unwrap_or(MAX_GROUP_SIZE);
 
         Box::pin(stream! {
@@ -449,6 +529,9 @@ where
             futures::pin_mut!(stream);
             let mut groups: HashMap<String, Vec<T>> = HashMap::new();
             let mut group_timestamps: HashMap<String, u64> = HashMap::new();
+            // Group start times in arrival order, for the timeout sweep.
+            let mut group_starts: std::collections::VecDeque<(u64, String)> =
+                std::collections::VecDeque::new();
             let mut group_order = KeyRecency::new();
             let mut last_key: Option<String> = None;
             let mut item_count = 0u64;
@@ -463,10 +546,43 @@ where
                 // Periodic cleanup to prevent memory leaks
                 item_count += 1;
                 if item_count % CLEANUP_INTERVAL == 0 {
-                    // `groups` and `group_timestamps` share a key space: evict
-                    // `groups` by recency, then drop any timestamp left orphaned.
-                    evict_oldest_entries(&mut groups, &mut group_order, MAX_HASHMAP_KEYS);
-                    group_timestamps.retain(|k, _| groups.contains_key(k));
+                    // Bound memory by FLUSHING the least recently used groups,
+                    // not by deleting them: each evicted group is emitted
+                    // through `f` like any other. (Dropping them silently lost
+                    // every event of every key past the 10,000th.)
+                    let evicted = take_oldest_entries(&mut groups, &mut group_order, MAX_HASHMAP_KEYS);
+                    for (evicted_key, group_items) in evicted {
+                        group_timestamps.remove(&evicted_key);
+                        let state_access = StateAccess::new(storage.clone(), evicted_key.clone());
+                        match f(evicted_key, group_items, state_access).await {
+                            Ok(result) => yield Ok(result),
+                            Err(e) => yield Err(e),
+                        }
+                    }
+                }
+
+                // Time out groups for EVERY key, oldest first. Checking only
+                // the key that just arrived meant a key that went quiet was
+                // never flushed until the stream ended.
+                if let Some(timeout) = timeout_ms {
+                    while let Some((started, _)) = group_starts.front() {
+                        if now.saturating_sub(*started) <= timeout {
+                            break;
+                        }
+                        let (started, expired_key) = group_starts.pop_front().unwrap();
+                        // Skip entries for groups already emitted and restarted.
+                        if group_timestamps.get(&expired_key) != Some(&started) {
+                            continue;
+                        }
+                        group_timestamps.remove(&expired_key);
+                        if let Some(group_items) = groups.remove(&expired_key) {
+                            let state_access = StateAccess::new(storage.clone(), expired_key.clone());
+                            match f(expired_key, group_items, state_access).await {
+                                Ok(result) => yield Ok(result),
+                                Err(e) => yield Err(e),
+                            }
+                        }
+                    }
                 }
 
                 // Check if we need to emit the previous group due to key change
@@ -488,7 +604,7 @@ where
 
                 // Optimized timeout check - only check current key instead of all groups
                 if let (Some(timeout), Some(&group_start)) = (timeout_ms, group_timestamps.get(&key)) {
-                    if now.saturating_sub(group_start) > timeout {
+                    if group_timed_out(now, group_start, timeout) {
                         if let Some(group_items) = groups.remove(&key) {
                             let state_access = StateAccess::new(storage.clone(), key.clone());
                             match f(key.clone(), group_items, state_access).await {
@@ -503,7 +619,18 @@ where
                 // Add item to current group
                 group_order.touch(&key);
                 let group = groups.entry(key.clone()).or_insert_with(Vec::new);
-                group_timestamps.entry(key.clone()).or_insert(now);
+                if !group_timestamps.contains_key(&key) {
+                    group_timestamps.insert(key.clone(), now);
+                    if timeout_ms.is_some() {
+                        group_starts.push_back((now, key.clone()));
+                        // Groups also end by size, key change and eviction,
+                        // which leave their entry here behind. Compact so the
+                        // queue tracks live groups, not group churn.
+                        if group_starts.len() > group_timestamps.len().saturating_mul(2).saturating_add(64) {
+                            group_starts.retain(|(started, k)| group_timestamps.get(k) == Some(started));
+                        }
+                    }
+                }
                 group.push(item);
 
                 // Check if we should emit this group due to size limit
@@ -527,7 +654,7 @@ where
 
             if let Some(timeout) = timeout_ms {
                 for (key, &group_start) in &group_timestamps {
-                    if now.saturating_sub(group_start) > timeout {
+                    if group_timed_out(now, group_start, timeout) {
                         expired_keys.push(key.clone());
                     }
                 }
@@ -570,8 +697,10 @@ where
         F: FnMut(T) -> T + Send + Sync + 'static,
         Self: Sized,
     {
-        let storage = config.create_storage_arc();
-        let ttl_ms = ttl.as_millis() as u64;
+        let namespace = config.namespace.clone();
+        // The record must outlive the period it governs; see `with_min_ttl`.
+        let storage = config.with_min_ttl(ttl).create_storage_arc();
+        let ttl_ms = saturating_millis(ttl);
 
         Box::pin(stream! {
             let stream = self;
@@ -582,7 +711,7 @@ where
                     Ok(key) => key,
                     Err(e) => { yield Err(e); continue; }
                 };
-                let state_access = StateAccess::new(storage.clone(), key.clone());
+                let state_access = StateAccess::new(storage.clone(), operator_key("dedup", namespace.as_deref(), &key));
 
                 let now = unix_timestamp_millis();
                 let state_bytes = match state_access.get().await {
@@ -590,16 +719,20 @@ where
                     None => Vec::new(),
                 };
 
-                let last_seen: u64 = if state_bytes.is_empty() {
-                    0
+                // `None` = never seen. Encoding that as timestamp 0 made a very
+                // long ttl (`Duration::MAX` for "deduplicate forever") drop
+                // even first occurrences, since `now - 0 > ttl` was never true.
+                let last_seen: Option<u64> = if state_bytes.is_empty() {
+                    None
                 } else {
-                    match serde_json::from_slice(&state_bytes) {
-                        Ok(timestamp) => timestamp,
-                        Err(_) => 0,
-                    }
+                    serde_json::from_slice(&state_bytes).ok()
                 };
 
-                if now.saturating_sub(last_seen) > ttl_ms {
+                let is_new = match last_seen {
+                    None => true,
+                    Some(seen) => now.saturating_sub(seen) > ttl_ms,
+                };
+                if is_new {
                     
                     
                     // Handle serialization error gracefully
@@ -665,8 +798,10 @@ where
         F: FnMut(T) -> T + Send + Sync + 'static,
         Self: Sized,
     {
-        let storage = config.create_storage_arc();
-        let window_ms = window_duration.as_millis() as u64;
+        let namespace = config.namespace.clone();
+        // The record must outlive the period it governs; see `with_min_ttl`.
+        let storage = config.with_min_ttl(window_duration).create_storage_arc();
+        let window_ms = saturating_millis(window_duration);
 
         Box::pin(stream! {
             let stream = self;
@@ -677,7 +812,7 @@ where
                     Ok(key) => key,
                     Err(e) => { yield Err(e); continue; }
                 };
-                let state_access = StateAccess::new(storage.clone(), key.clone());
+                let state_access = StateAccess::new(storage.clone(), operator_key("throttle", namespace.as_deref(), &key));
 
                 let now = unix_timestamp_millis();
                 let (mut throttle_state, _is_new) = load_throttle_state(&state_access, now).await;
@@ -727,8 +862,10 @@ where
         F: FnMut(T, bool) -> T + Send + Sync + 'static,
         Self: Sized,
     {
-        let storage = config.create_storage_arc();
-        let timeout_ms = session_timeout.as_millis() as u64;
+        let namespace = config.namespace.clone();
+        // The record must outlive the period it governs; see `with_min_ttl`.
+        let storage = config.with_min_ttl(session_timeout).create_storage_arc();
+        let timeout_ms = saturating_millis(session_timeout);
 
         Box::pin(stream! {
             let stream = self;
@@ -739,7 +876,7 @@ where
                     Ok(key) => key,
                     Err(e) => { yield Err(e); continue; }
                 };
-                let state_access = StateAccess::new(storage.clone(), key.clone());
+                let state_access = StateAccess::new(storage.clone(), operator_key("session", namespace.as_deref(), &key));
 
                 let now = unix_timestamp_millis();
                 let state_bytes = match state_access.get().await {
@@ -833,8 +970,11 @@ where
                 pattern.push(item);
 
                 // Limit pattern buffer size to prevent memory overflow
-                if pattern.len() > MAX_PATTERN_SIZE {
-                    let drained = pattern.len() - MAX_PATTERN_SIZE;
+                // Never cap below `pattern_size`, or a pattern longer than the
+                // cap could not be assembled and `f` would never be called.
+                let cap = MAX_PATTERN_SIZE.max(pattern_size);
+                if pattern.len() > cap {
+                    let drained = pattern.len() - cap;
                     pattern.drain(0..drained);
                 }
 
@@ -890,7 +1030,7 @@ where
             let mut right_buffer: HashMap<String, Vec<RightItemWithTime<U>>> = HashMap::new();
             let mut left_order = KeyRecency::new();
             let mut right_order = KeyRecency::new();
-            let window_ms = window_duration.as_millis() as u64;
+            let window_ms = saturating_millis(window_duration);
             let mut item_count = 0u64;
 
             // Track each side separately: one input ending must not discard the
@@ -1093,6 +1233,13 @@ where
                         items
                     };
 
+                    // A drained tumbling window leaves an empty buffer behind;
+                    // drop it, or the map keeps an entry for every key that
+                    // has ever completed a window.
+                    if windows.get(&key).is_some_and(|w| w.is_empty()) {
+                        windows.remove(&key);
+                    }
+
                     let state_access = StateAccess::new(storage.clone(), key.clone());
                     match f(window_items, state_access).await {
                         Ok(result) => yield Ok(result),
@@ -1174,7 +1321,15 @@ impl StateAccess {
     {
         let current = self.get_as::<T>().await?.unwrap_or(default);
         let next = f(current);
-        self.set_as(&next).await?;
+        // Only persist what reads back (see the same guard in fold/reduce): a
+        // NaN or infinity is written as JSON `null` and would make every later
+        // `get_as`/`update` for this key fail until the TTL expired.
+        let bytes = serde_json::to_vec(&next)?;
+        serde_json::from_slice::<T>(&bytes)?;
+        self.storage
+            .set(&self.key, &bytes)
+            .await
+            .map_err(|e| StateError::Storage(e.to_string()))?;
         Ok(next)
     }
 }
@@ -1196,6 +1351,24 @@ where
 
 #[cfg(test)]
 mod evict_tests {
+    #[test]
+    fn group_timeout_tolerates_a_clock_that_went_backwards() {
+        // `now` earlier than the group's start: the wall clock stepped back.
+        // `now - group_start` underflowed and panicked here before the fix.
+        assert!(!super::group_timed_out(1_000, 5_000, 10));
+        // And the ordinary cases.
+        assert!(super::group_timed_out(5_011, 5_000, 10));
+        assert!(!super::group_timed_out(5_010, 5_000, 10), "exactly at the limit is not past it");
+    }
+
+    #[test]
+    fn operator_keys_are_separated_by_kind_and_by_namespace() {
+        use super::operator_key;
+        assert_ne!(operator_key("fold", None, "u1"), operator_key("reduce", None, "u1"));
+        assert_ne!(operator_key("fold", Some("a"), "u1"), operator_key("fold", Some("b"), "u1"));
+        assert_ne!(operator_key("fold", None, "u1"), "u1");
+    }
+
     use super::*;
 
     fn insert(map: &mut HashMap<String, u32>, order: &mut KeyRecency, key: &str, v: u32) {

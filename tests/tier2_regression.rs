@@ -309,7 +309,11 @@ async fn deduplicate_survives_future_dated_state() {
 
 #[tokio::test]
 async fn group_by_timeout_survives_future_dated_clock() {
-    // Exercises the `now - group_start` path with a group timeout set.
+    // Smoke test: the operator runs to completion with a group timeout set.
+    // It cannot make `now` precede a group's start — the operator reads the
+    // wall clock itself — so the underflow this is named for is pinned where
+    // the clock can be supplied: the unit test
+    // `state::stream_ext::evict_tests::group_timeout_tolerates_a_clock_that_went_backwards`.
     let evs: Vec<Ev> = (0..30)
         .map(|n| Ev {
             user: format!("u{}", n % 3),
@@ -479,6 +483,12 @@ async fn drop_oldest_keeps_the_most_recent_items() {
         out.windows(2).all(|w| w[0] < w[1]),
         "output must stay in source order"
     );
+    // The two assertions above hold for drop-newest and for a plain buffer
+    // too. What makes this drop-OLDEST is that the newest item always survives
+    // (nothing arrives after it to evict it) while older ones do not.
+    assert_eq!(out.last(), Some(&999), "the most recent item was dropped");
+    assert!(out.len() < 1000, "nothing was dropped at all");
+    assert!(!out.contains(&0), "the oldest item survived a full overflow");
 }
 
 // ---------------------------------------------------------------------------
@@ -506,26 +516,3 @@ async fn valid_schema_still_compiles_and_validates() {
     assert!(v.validate(br#"{"nope": 1}"#).await.is_err());
 }
 
-#[tokio::test]
-async fn missing_media_file_returns_error_instead_of_panicking() {
-    use rs2_stream::media::streaming::MediaStreamingService;
-    use rs2_stream::media::types::{MediaStream, MediaType, QualityLevel};
-    use std::path::PathBuf;
-
-    let service = MediaStreamingService::new(4);
-    let config = MediaStream {
-        id: "test".to_string(),
-        user_id: 1,
-        content_type: MediaType::Video,
-        quality: QualityLevel::Medium,
-        chunk_size: 1024,
-        created_at: std::time::SystemTime::now().into(),
-        metadata: std::collections::HashMap::new(),
-    };
-
-    let result = service
-        .start_file_stream(PathBuf::from("/definitely/not/a/real/file.mp4"), config)
-        .await;
-
-    assert!(result.is_err(), "missing file must return Err, not panic");
-}

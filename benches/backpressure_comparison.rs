@@ -8,8 +8,11 @@ fn bench_backpressure_strategies(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("backpressure_strategies");
     group.measurement_time(Duration::from_secs(10));
+    group.sample_size(100);
 
-    let data_size = 100_000;
+    // 20k preserves the Block-waits vs Drop-sheds contrast at a fifth of the
+    // cost, buying back the sample count that drives accuracy.
+    let data_size = 20_000;
     let strategies = vec![
         BackpressureStrategy::Block,
         BackpressureStrategy::DropOldest,

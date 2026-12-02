@@ -5,7 +5,7 @@ use futures_util::StreamExt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::Mutex;
 
 #[derive(Debug)]
 pub enum PipelineError {
@@ -299,65 +299,75 @@ impl<T: Send + Clone + 'static> Pipeline<T> {
                 }
                 PipelineNode::Branch { name: _name, sinks } => {
                     if let Some(s) = stream.take() {
-                        // Use broadcast to fan out to multiple sinks
-                        let (tx, _) = broadcast::channel(self.config.buffer_size);
-
-                        // Subscribe every sink BEFORE the feeder starts, otherwise
-                        // items sent in the gap are lost and the very first `send`
-                        // fails for want of receivers.
-                        let mut handles = Vec::new();
+                        // Fan out through one bounded channel per sink, with an
+                        // awaited send, so the slowest sink paces the source.
+                        //
+                        // This used to be a `broadcast` ring fed by a
+                        // non-waiting send: whenever the source outran a sink
+                        // the oldest entries were overwritten, the sink logged
+                        // a warning, and `run()` still returned `Ok` — a source
+                        // larger than `buffer_size` delivered only its tail.
+                        let capacity = self.config.buffer_size.max(1);
+                        let mut tasks = BranchTasks::default();
+                        let mut senders = Vec::new();
+                        let mut sink_handles = Vec::new();
                         for sink_func in sinks {
-                            let mut rx = tx.subscribe();
-
-                            // Create a stream from the broadcast receiver.
-                            // `Lagged` means this sink fell behind by more than
-                            // buffer_size; drop what was missed and keep going
-                            // rather than silently ending the stream.
+                            let (tx, mut rx) = tokio::sync::mpsc::channel::<T>(capacity);
+                            senders.push(tx);
                             let sink_stream = stream! {
-                                loop {
-                                    match rx.recv().await {
-                                        Ok(item) => yield item,
-                                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                            log::warn!(
-                                                "pipeline branch sink lagged; {} items dropped \
-                                                 (raise PipelineConfig::buffer_size)",
-                                                skipped
-                                            );
-                                            continue;
-                                        }
-                                        Err(broadcast::error::RecvError::Closed) => break,
-                                    }
+                                while let Some(item) = rx.recv().await {
+                                    yield item;
                                 }
                             }
                             .boxed();
-
-                            handles.push(tokio::spawn(async move {
+                            let handle = tokio::spawn(async move {
                                 sink_func(sink_stream).await;
-                            }));
+                            });
+                            tasks.0.push(handle.abort_handle());
+                            sink_handles.push(handle);
                         }
 
-                        // Feed the broadcast channel. Moving `tx` in means it is
-                        // dropped when the source is exhausted, which closes the
-                        // channel and lets the sinks finish.
+                        // Dropping `senders` when the source is exhausted closes
+                        // every channel and lets the sinks finish.
                         let feeder = tokio::spawn(async move {
                             let mut stream = s;
                             while let Some(item) = stream.next().await {
-                                if tx.send(item).is_err() {
-                                    break; // All receivers dropped
+                                // A sink that has finished early just stops
+                                // receiving; the others still get every item.
+                                senders.retain(|tx| !tx.is_closed());
+                                if senders.is_empty() {
+                                    break;
                                 }
+                                let last = senders.len() - 1;
+                                for tx in &senders[..last] {
+                                    let _ = tx.send(item.clone()).await;
+                                }
+                                let _ = senders[last].send(item).await;
                             }
                         });
+                        tasks.0.push(feeder.abort_handle());
 
-                        // Wait for all sinks to complete
-                        for handle in handles {
+                        // `tasks` aborts whatever is still running if this
+                        // future is dropped (a timeout or `select!` around
+                        // `run()`) or returns early below.
+                        for handle in sink_handles {
                             if let Err(e) = handle.await {
                                 return Err(PipelineError::RuntimeError(Box::new(e)));
                             }
                         }
 
-                        if let Err(e) = feeder.await {
-                            return Err(PipelineError::RuntimeError(Box::new(e)));
+                        // Every sink has finished, so nothing more can be
+                        // delivered. Stop the feeder instead of waiting for it:
+                        // parked on a quiet source it only notices the closed
+                        // channels when another item arrives, which on a live
+                        // source may be never.
+                        feeder.abort();
+                        match feeder.await {
+                            Ok(()) => {}
+                            Err(e) if e.is_cancelled() => {}
+                            Err(e) => return Err(PipelineError::RuntimeError(Box::new(e))),
                         }
+                        drop(tasks);
                     }
                 }
             }
@@ -368,6 +378,20 @@ impl<T: Send + Clone + 'static> Pipeline<T> {
             None => None,
         };
         Ok(snapshot)
+    }
+}
+
+/// Aborts a branch's feeder and sink tasks when dropped, so cancelling
+/// `Pipeline::run()` — or returning early because one sink panicked — does not
+/// leave the rest running detached. Aborting a finished task is a no-op.
+#[derive(Default)]
+struct BranchTasks(Vec<tokio::task::AbortHandle>);
+
+impl Drop for BranchTasks {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
     }
 }
 

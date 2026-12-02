@@ -71,27 +71,6 @@ stream.auto_backpressure_with_rs2(backpressure_config)
 | `low_watermark` | When to resume processing | Lower values reduce stop/start frequency. Default: 25% of buffer_size |
 | `high_watermark` | When to pause processing | Higher values increase throughput but risk overflow. Default: 75% of buffer_size |
 
-### File I/O Configuration
-
-Optimize file operations for different workloads:
-
-```rust
-// High-throughput file processing
-let file_config = FileConfig {
-    buffer_size: 65536,           // 64KB buffers for large files
-    read_ahead: true,             // Enable read-ahead for sequential access
-    sync_on_write: false,         // Disable sync for maximum throughput
-    compression: None,            // No compression for raw speed
-};
-```
-
-| Parameter | Description | Performance Impact |
-|-----------|-------------|-------------------|
-| `buffer_size` | Size of I/O buffers | Larger values (32KB-128KB) improve throughput for sequential access. Default: 8KB |
-| `read_ahead` | Whether to prefetch data | Enable for sequential access; disable for random access |
-| `sync_on_write` | Whether to sync after writes | Disable for maximum throughput; enable for durability |
-| `compression` | Optional compression | Disable for maximum throughput; enable to reduce I/O at CPU cost |
-
 ### Advanced Throughput Techniques
 
 Additional methods to optimize throughput:

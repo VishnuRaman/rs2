@@ -265,7 +265,10 @@ fn bench_stateful_window(c: &mut Criterion) {
 
                 let stream = stream::iter(events);
                 let result = stream
-                    .stateful_window_rs2(config, key_extractor, 100, |window, state_access| {
+                    // 100 keys, so a window of 10 fills at both sizes (10 and 100
+                    // events per key). At 100 it never filled for the 1K case and
+                    // the benchmark timed zero window calls.
+                    .stateful_window_rs2(config, key_extractor, 10, |window, state_access| {
                         Box::pin(async move {
                             let sum: f64 = window.iter().map(|e| e.value).sum();
                             let count = window.len() as f64;
@@ -531,7 +534,7 @@ fn bench_state_configurations(c: &mut Criterion) {
             });
         });
 
-        group.bench_with_input(BenchmarkId::new("persistent_config", size), size, |b, &size| {
+        group.bench_with_input(BenchmarkId::new("long_lived_config", size), size, |b, &size| {
             b.to_async(&rt).iter(|| async {
                 let events = create_test_events(size);
                 let config = StateConfigs::long_lived();
@@ -662,7 +665,9 @@ fn bench_cardinality_impact(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("high_cardinality", size), size, |b, &size| {
             b.to_async(&rt).iter(|| async {
                 let events = create_high_cardinality_events(size); // Each user is unique
-                let config = StateConfigs::session();
+                // `session()` caps the store at 1,000 keys, which evicted most of
+                // the keys this benchmark exists to hold.
+                let config = StateConfigs::long_lived();
                 let key_extractor = CustomKeyExtractor::new(|event: &TestEvent| event.user_id.clone());
 
                 let stream = stream::iter(events);

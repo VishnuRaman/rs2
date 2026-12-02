@@ -95,8 +95,8 @@ Testing on multi-core hardware with different concurrency levels:
 
 | **Aspect** | **RS2 Implementation** | **Performance Characteristics** |
 |------------|----------------------|--------------------------------|
-| **Memory Usage** | ✅ Bounded | 10k keys per operation, configurable limits |
-| **Cleanup Strategy** | ✅ Simple eviction | Alphabetical key removal, periodic cleanup |
+| **Memory Usage** | ✅ Configurable | Bounded by `StateConfig::max_size` (unbounded if unset); buffering operators flush past 10k open keys |
+| **Cleanup Strategy** | ✅ LRU eviction | Least-recently-used keys first, periodic TTL sweep |
 | **Storage Backends** | ✅ In-memory + custom | Fast in-memory, extensible for persistence |
 | **Key Partitioning** | ✅ Custom extractors | Flexible state organization |
 | **TTL Management** | ✅ Automatic | Background cleanup, configurable intervals |

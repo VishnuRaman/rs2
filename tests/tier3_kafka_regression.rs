@@ -13,7 +13,15 @@ use testcontainers::runners::AsyncRunner;
 use testcontainers::*;
 use testcontainers_modules::kafka::apache::{Kafka, KAFKA_PORT};
 use tokio::time::sleep;
-use uuid::Uuid;
+
+/// Bound a consumer read. A Kafka source stream never ends by itself, so an
+/// un-timed `take(n).collect()` turns "the message never arrived" into a hung
+/// test binary instead of a failure.
+async fn within<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(30), fut)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Event {
@@ -24,6 +32,7 @@ struct Event {
 struct Env {
     connector: KafkaConnector,
     topic: String,
+    bootstrap: String,
     _container: ContainerAsync<Kafka>,
 }
 
@@ -52,7 +61,8 @@ impl Env {
 
         Ok(Self {
             connector,
-            topic: format!("tier3-{}", Uuid::new_v4()),
+            bootstrap,
+            topic: format!("tier3-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()),
             _container: container,
         })
     }
@@ -66,10 +76,43 @@ impl Env {
         }
     }
 
+    /// Read `n` records straight off the broker, key included. Nothing in the
+    /// public API exposes record keys, so this drops to the raw client.
+    async fn raw_records(&self, n: usize) -> Vec<(Option<String>, Vec<u8>)> {
+        use rdkafka::config::ClientConfig;
+        use rdkafka::consumer::{Consumer, StreamConsumer};
+        use rdkafka::Message;
+
+        let consumer: StreamConsumer = ClientConfig::new()
+            .set("bootstrap.servers", &self.bootstrap)
+            .set(
+                "group.id",
+                format!("raw-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()),
+            )
+            .set("auto.offset.reset", "earliest")
+            .set("enable.auto.commit", "false")
+            .create()
+            .expect("raw consumer");
+        consumer.subscribe(&[self.topic.as_str()]).expect("subscribe");
+
+        let mut out = Vec::new();
+        while out.len() < n {
+            let msg = tokio::time::timeout(Duration::from_secs(20), consumer.recv())
+                .await
+                .expect("timed out reading raw records")
+                .expect("broker error");
+            out.push((
+                msg.key().map(|k| String::from_utf8_lossy(k).into_owned()),
+                msg.payload().unwrap_or_default().to_vec(),
+            ));
+        }
+        out
+    }
+
     /// Consumer-side config. Kafka requires a group to subscribe.
     fn consumer_config(&self) -> KafkaConfig {
         KafkaConfig {
-            group_id: Some(format!("g-{}", Uuid::new_v4())),
+            group_id: Some(format!("g-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos())),
             ..self.config()
         }
     }
@@ -120,11 +163,31 @@ async fn key_field_partitions_by_the_named_field() {
     .await
     .expect("consume");
 
-    let got: Vec<Event> = stream.take(6).collect::<Vec<_>>().await;
+    let got: Vec<Event> = within("6 round-tripped events", stream.take(6).collect::<Vec<_>>()).await;
     assert_eq!(got.len(), 6, "all produced events must be consumable");
     for e in &events {
         assert!(got.contains(e), "missing event {:?}", e);
     }
+
+    // Round-tripping alone proves nothing about keying -- it passes just as
+    // well when no key is attached. Read the raw records and check the key
+    // Kafka actually received.
+    let raw = env.raw_records(6).await;
+    assert_eq!(raw.len(), 6, "expected 6 raw records");
+    for (key, payload) in &raw {
+        let event: Event = serde_json::from_slice(payload).expect("payload");
+        assert_eq!(
+            key.as_deref(),
+            Some(event.user_id.as_str()),
+            "record for {:?} carried key {:?}, expected its user_id",
+            event,
+            key
+        );
+    }
+
+    // The point of a partition key: equal keys land on one partition.
+    let u0: Vec<_> = raw.iter().filter(|(k, _)| k.as_deref() == Some("u0")).collect();
+    assert_eq!(u0.len(), 3, "expected 3 records keyed u0");
 }
 
 #[tokio::test]
@@ -178,7 +241,7 @@ async fn malformed_messages_surface_as_errors() {
         .await
         .expect("consume");
 
-    let got: Vec<_> = stream.take(2).collect::<Vec<_>>().await;
+    let got: Vec<_> = within("2 decode errors", stream.take(2).collect::<Vec<_>>()).await;
     assert_eq!(got.len(), 2);
     assert!(
         got.iter().all(|r| r.is_err()),
@@ -211,11 +274,14 @@ async fn well_formed_messages_come_back_as_ok() {
         .await
         .expect("consume");
 
-    let got: Vec<Event> = stream
-        .take(3)
-        .filter_map(|r| async move { r.ok() })
-        .collect::<Vec<_>>()
-        .await;
+    let got: Vec<Event> = within(
+        "3 decoded events",
+        stream
+            .take(3)
+            .filter_map(|r| async move { r.ok() })
+            .collect::<Vec<_>>(),
+    )
+    .await;
     assert_eq!(got.len(), 3);
 }
 
@@ -272,7 +338,7 @@ async fn metadata_reports_real_broker_state() {
 #[serial]
 async fn manual_commit_persists_offsets_across_consumers() {
     let env = Env::new().await.expect("kafka");
-    let group = format!("manual-{}", Uuid::new_v4());
+    let group = format!("manual-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
 
     let events: Vec<Event> = (0..4)
         .map(|seq| Event {
@@ -298,7 +364,7 @@ async fn manual_commit_persists_offsets_across_consumers() {
             .from_source_manual_commit::<Event>(config.clone())
             .await
             .expect("consume");
-        let first: Vec<_> = stream.take(2).collect::<Vec<_>>().await;
+        let first: Vec<_> = within("the first 2 events", stream.take(2).collect::<Vec<_>>()).await;
         assert_eq!(first.len(), 2);
         handle.commit_sync().expect("commit");
     }

@@ -189,6 +189,7 @@ async fn test_storage_with_config() {
         cleanup_interval: Duration::from_millis(150),
         max_size: Some(2),
         custom_storage: None,
+        namespace: None,
     };
     let storage = config.create_storage_arc();
 
@@ -215,6 +216,7 @@ async fn test_custom_storage_type_without_storage_is_rejected() {
         cleanup_interval: Duration::from_secs(5),
         max_size: None,
         custom_storage: None,
+        namespace: None,
     };
     assert!(
         config.validate().is_err(),

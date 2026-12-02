@@ -99,9 +99,14 @@ async fn par_eval_map_is_still_concurrent() {
 
 #[tokio::test]
 async fn par_eval_map_tolerates_zero_concurrency() {
-    let out = par_eval_map(from_iter(0..3), 0, |x| async move { x })
-        .collect::<Vec<_>>()
-        .await;
+    // Without the clamp this is `buffered(0)`, which never makes progress:
+    // the timeout turns that regression into a failure instead of a hung run.
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        par_eval_map(from_iter(0..3), 0, |x| async move { x }).collect::<Vec<_>>(),
+    )
+    .await
+    .expect("concurrency 0 must not hang");
     assert_eq!(out, vec![0, 1, 2]);
 }
 
@@ -582,11 +587,23 @@ async fn time_window_join_scales_linearly() {
         start.elapsed()
     }
 
-    let elapsed = run(4000).await;
+    // Measure SCALING, not a wall-clock budget: an absolute bound fails on a
+    // slow runner with correct code and passes on a fast one with quadratic
+    // code. Quadrupling the input costs ~4x when linear and ~16x when quadratic.
+    async fn best_of(n: u32) -> Duration {
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            best = best.min(run(n).await);
+        }
+        best
+    }
+    let small = best_of(2_000).await;
+    let large = best_of(8_000).await;
+    let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-9);
     assert!(
-        elapsed < Duration::from_millis(150),
-        "join is still scanning the whole buffer: 4000 events took {:?}",
-        elapsed
+        ratio < 9.0,
+        "join is not scaling linearly: 4x the input took {ratio:.1}x the time \
+         ({small:?} -> {large:?})"
     );
 }
 

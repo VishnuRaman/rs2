@@ -47,7 +47,7 @@ where
 
 #[tokio::test]
 async fn test_backpressure_under_load() {
-    let result = auto_backpressure_block(from_iter(0..100), 10)
+    let result = prefetch(from_iter(0..100), 10)
         .then(|item| async move {
             let delay = if item % 10 == 0 { 5 } else { 1 };
             tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -60,13 +60,13 @@ async fn test_backpressure_under_load() {
 }
 
 #[tokio::test]
-async fn test_auto_backpressure_block_bounds_the_producer() {
+async fn test_block_strategy_bounds_the_producer() {
     // The previous timing tests here asserted that consecutive items arrived at
     // least 1ms (later 5ms) apart while the consumer itself slept 2ms (later
     // 10ms) per item inside `.then()`. That gap is created by the consumer, not
     // by backpressure, so both tests passed with the buffer made unbounded —
     // they measured `.then()` and never touched the thing under test.
-    let lag = max_producer_lag(|s| auto_backpressure_block(s, 8), 20).await;
+    let lag = max_producer_lag(|s| prefetch(s, 8), 20).await;
 
     // Capacity is `buffer_size` plus one slot per sender, plus the item the
     // producer holds while awaiting a free slot.
@@ -79,7 +79,7 @@ async fn test_auto_backpressure_block_bounds_the_producer() {
 
 #[tokio::test]
 async fn test_block_preserves_every_item_in_order() {
-    let out = auto_backpressure_block(from_iter(0..500u64), 4)
+    let out = prefetch(from_iter(0..500u64), 4)
         .collect::<Vec<_>>()
         .await;
     assert_eq!(out.len(), 500, "blocking must never drop");
@@ -233,22 +233,33 @@ async fn test_watermarks_drain_to_low_before_the_producer_resumes() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-#[allow(deprecated)]
-async fn test_deprecated_auto_backpressure_error_blocks() {
-    // `auto_backpressure_error` never errored — it awaited a bounded send, so it
-    // was `auto_backpressure_block` under a misleading name. It is deprecated
-    // rather than changed, and still blocks; this pins that it kept the
-    // behaviour callers actually had.
-    let lag = max_producer_lag(|s| auto_backpressure_error(s, 8), 20).await;
-    assert!(lag <= 16, "producer ran {} items ahead of a buffer of 8", lag);
+async fn test_block_config_actually_buffers_rather_than_passing_through() {
+    // `Block` routes to `prefetch`, and the giveaway that it is wired up at all
+    // is that the producer runs *ahead*. Checking only that nothing is dropped
+    // cannot tell a real buffer from returning the stream untouched -- a
+    // pull-based pass-through drops nothing either.
+    let buffered = max_producer_lag(
+        |s| auto_backpressure(s, config(BackpressureStrategy::Block, 32)),
+        20,
+    )
+    .await;
+    assert!(
+        buffered >= 8,
+        "Block produced a lag of {buffered}; the buffer is not being applied"
+    );
+    // ...and still bounded by roughly the configured size.
+    assert!(
+        buffered <= 64,
+        "producer ran {buffered} ahead of a buffer of 32"
+    );
 
-    let via_error = auto_backpressure_error(from_iter(0..200u64), 4)
-        .collect::<Vec<_>>()
-        .await;
-    let via_block = auto_backpressure_block(from_iter(0..200u64), 4)
-        .collect::<Vec<_>>()
-        .await;
-    assert_eq!(via_error, via_block, "the deprecated alias must not drift");
+    // A stream with no buffering, for contrast: the consumer pulls one at a
+    // time, so the producer never gets ahead.
+    let unbuffered = max_producer_lag(|s| s, 20).await;
+    assert!(
+        unbuffered < buffered,
+        "buffered lag {buffered} should exceed unbuffered lag {unbuffered}"
+    );
 }
 
 #[tokio::test]
@@ -402,7 +413,7 @@ async fn test_dispatch_routes_a_watermark_config_to_the_watermark_impl() {
 async fn test_watermark_hysteresis_is_tighter_than_a_plain_buffer() {
     // Same buffer_size on both sides; only the watermarks differ.
     let watermarked = max_producer_lag(|s| auto_backpressure_watermark(s, 64, 8, 24), 20).await;
-    let plain = max_producer_lag(|s| auto_backpressure_block(s, 64), 20).await;
+    let plain = max_producer_lag(|s| prefetch(s, 64), 20).await;
 
     assert!(
         watermarked < plain,

@@ -1019,6 +1019,12 @@ async fn test_stateful_window_sliding_overlap() {
             count: 4,
             is_new_session: None,
         },
+        TestData {
+            id: 1,
+            value: "e".to_string(),
+            count: 5,
+            is_new_session: None,
+        },
     ];
 
     let stream = futures::stream::iter(data);
@@ -1044,13 +1050,15 @@ async fn test_stateful_window_sliding_overlap() {
         .map(|r| r.unwrap())
         .collect();
 
-    // With window_size=3 and slide_size=2, we should get overlapping windows
-    // Window 1: [a, b, c] -> sum = 6
-    // Window 2: [c, d] -> partial window, should not be emitted since emit_partial=false
-    assert_eq!(results.len(), 1, "Should have exactly one full window");
-    assert!(
-        results[0].contains("Sliding window sum: 6"),
-        "First window should sum to 6"
+    // With window_size=3 and slide_size=2 the windows overlap by one item:
+    // Window 1: [a, b, c] -> 6
+    // Window 2: [c, d, e] -> 12   (c is shared -- that is the overlap)
+    // Four items could not show this: sliding and tumbling both emit only
+    // [a, b, c], so the test passed with `slide_size` ignored entirely.
+    assert_eq!(
+        results,
+        vec!["Sliding window sum: 6", "Sliding window sum: 12"],
+        "the second window must reuse the tail of the first"
     );
 }
 

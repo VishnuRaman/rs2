@@ -108,9 +108,14 @@ where
                         None => return Err(QueueError::Closed),
                     }
                 };
-                match sender.send(item).await {
-                    Ok(_) => {
+                // Reserve the slot, count the item, THEN make it visible. Counting
+                // after `send` let a consumer on another thread receive the
+                // item and decrement first, wrapping the counter to usize::MAX.
+                let reserved = sender.reserve().await;
+                match reserved {
+                    Ok(permit) => {
                         len.fetch_add(1, Ordering::Relaxed);
+                        permit.send(item);
                         Ok(())
                     }
                     Err(_) => Err(QueueError::Disconnected),
@@ -120,12 +125,15 @@ where
                 let guard = sender.lock().unwrap();
                 match &*guard {
                     Some(sender) => {
+                        // Count before the item becomes visible; undo if it
+                        // never did.
+                        len.fetch_add(1, Ordering::Relaxed);
                         match sender.send(item) {
-                            Ok(_) => {
-                                len.fetch_add(1, Ordering::Relaxed);
-                                Ok(())
+                            Ok(_) => Ok(()),
+                            Err(_) => {
+                                len.fetch_sub(1, Ordering::Relaxed);
+                                Err(QueueError::Disconnected)
                             }
-                            Err(_) => Err(QueueError::Disconnected),
                         }
                     }
                     None => Err(QueueError::Closed),
@@ -144,9 +152,11 @@ where
                 let guard = sender.lock().unwrap();
                 match &*guard {
                     Some(sender) => {
-                        match sender.try_send(item) {
-                            Ok(_) => {
+                        match sender.try_reserve() {
+                            Ok(permit) => {
+                                // Count before the item becomes visible.
                                 len.fetch_add(1, Ordering::Relaxed);
+                                permit.send(item);
                                 Ok(())
                             }
                             Err(mpsc::error::TrySendError::Full(_)) => Err(QueueError::Full),
@@ -160,12 +170,15 @@ where
                 let guard = sender.lock().unwrap();
                 match &*guard {
                     Some(sender) => {
+                        // Count before the item becomes visible; undo if it
+                        // never did.
+                        len.fetch_add(1, Ordering::Relaxed);
                         match sender.send(item) {
-                            Ok(_) => {
-                                len.fetch_add(1, Ordering::Relaxed);
-                                Ok(())
+                            Ok(_) => Ok(()),
+                            Err(_) => {
+                                len.fetch_sub(1, Ordering::Relaxed);
+                                Err(QueueError::Disconnected)
                             }
-                            Err(_) => Err(QueueError::Disconnected),
                         }
                     }
                     None => Err(QueueError::Closed),

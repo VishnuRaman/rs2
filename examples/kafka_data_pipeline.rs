@@ -494,9 +494,15 @@ async fn main() {
     )
     .await
     .expect("Failed to connect to Kafka source");
+    // The topic carries JSON text, read here as `String`. Validate the parsed
+    // document, not the string: a `String` serializes to a JSON *string*, which
+    // can never satisfy an object schema, so validating it directly rejected
+    // every message and the pipeline produced nothing at all.
     let schema_validated_stream = raw_activity_stream
+        .filter_map(|json| async move { serde_json::from_str::<serde_json::Value>(&json).ok() })
+        .boxed()
         .with_schema_validation_rs2(schema_validator)
-        .filter_map(|json| async move { serde_json::from_str::<UserActivity>(&json).ok() })
+        .filter_map(|doc| async move { serde_json::from_value::<UserActivity>(doc).ok() })
         .boxed();
     let validated_stream = schema_validated_stream.map_rs2(validate_activity).boxed();
 

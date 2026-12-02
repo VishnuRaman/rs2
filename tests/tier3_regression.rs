@@ -376,20 +376,37 @@ async fn long_cleanup_interval_defers_sweeping() {
 
 #[tokio::test]
 async fn state_config_cleanup_interval_reaches_the_storage() {
-    let config = StateConfig::default()
+    // TTL 50ms but sweeps only every 10 minutes. If the configured interval
+    // reaches the store, expired entries are still ALLOCATED after the TTL —
+    // unreadable, but not yet swept. If it were dropped on the way (the bug
+    // this guards: the field was once stored and never read), the store would
+    // sweep on its default schedule, which is the TTL, and they would be gone.
+    //
+    // The previous version asserted only that an expired key reads as `None`,
+    // which TTL-on-read guarantees with no sweeping at all, and used an
+    // interval equal to the default — so it passed either way.
+    let lazy = StateConfig::default()
         .ttl(Duration::from_millis(50))
-        .cleanup_interval(Duration::from_millis(50));
-    let storage = config.create_storage_arc();
+        .cleanup_interval(Duration::from_secs(600))
+        .create_in_memory();
+    let eager = StateConfig::default()
+        .ttl(Duration::from_millis(50))
+        .cleanup_interval(Duration::from_millis(50))
+        .create_in_memory();
 
-    for i in 0..5 {
-        storage.set(&format!("k{}", i), b"payload").await.unwrap();
+    for store in [&lazy, &eager] {
+        for i in 0..5 {
+            store.set(&format!("k{}", i), b"payload").await.unwrap();
+        }
     }
     tokio::time::sleep(Duration::from_millis(150)).await;
-    storage.set("trigger", b"payload").await.unwrap();
+    for store in [&lazy, &eager] {
+        store.set("trigger", b"payload").await.unwrap();
+        assert_eq!(store.get("k0").await, None, "expired entry still readable");
+    }
 
-    // Reachable only through the trait, so assert on observable behaviour.
-    assert_eq!(storage.get("k0").await, None, "expired entry still readable");
-    assert!(storage.get("trigger").await.is_some());
+    assert_eq!(lazy.allocated_len().await, 6, "swept before its 10-minute interval");
+    assert_eq!(eager.allocated_len().await, 1, "a 50ms interval never swept");
 }
 
 // ---------------------------------------------------------------------------
@@ -682,12 +699,24 @@ async fn watermark_producer_pauses_and_resumes_with_a_slow_consumer() {
 
 #[tokio::test]
 async fn watermark_stream_stops_when_consumer_drops() {
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
     use std::sync::Arc;
-    let produced = Arc::new(AtomicUsize::new(0));
-    let counter = produced.clone();
+
+    // Observe termination itself: the source carries a flag set when it is
+    // dropped. The earlier version watched a "produced" counter stop moving,
+    // which it did in any case — after 5 of 24 items the producer was already
+    // parked by backpressure, so the counter froze whether or not the drop was
+    // ever signalled, and a leaked producer task passed the test.
+    struct Flag(Arc<AtomicBool>);
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.store(true, AtomicOrdering::SeqCst);
+        }
+    }
+    let dropped = Arc::new(AtomicBool::new(false));
+    let flag = Flag(dropped.clone());
     let source = from_iter(0u64..).map_rs2(move |x| {
-        counter.fetch_add(1, AtomicOrdering::Relaxed);
+        let _keep = &flag;
         x
     });
 
@@ -699,10 +728,10 @@ async fn watermark_stream_stops_when_consumer_drops() {
     }
 
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let a = produced.load(AtomicOrdering::Relaxed);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let b = produced.load(AtomicOrdering::Relaxed);
-    assert_eq!(a, b, "producer kept running after the consumer went away ({a} -> {b})");
+    assert!(
+        dropped.load(AtomicOrdering::SeqCst),
+        "the producer task (and the source it owns) outlived its consumer"
+    );
 }
 
 // ---------------------------------------------------------------------------

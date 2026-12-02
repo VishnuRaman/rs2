@@ -243,11 +243,13 @@ async fn merge_either_tags_each_value_with_its_branch() {
 
 #[tokio::test]
 async fn interleave_stops_at_the_shorter_side() {
-    // FS2's `interleave`: alternate from the left, stop when either runs out.
+    // FS2's `interleave` is `zip` then flatten: only complete pairs come out.
+    // `Stream(1,3,5).interleave(Stream(2))` is `List(1, 2)` — this test used to
+    // pin `[1, 2, 3]`, a dangling left element FS2 never emits.
     let out = interleave(from_iter(vec![1, 3, 5]), from_iter(vec![2]))
         .collect::<Vec<_>>()
         .await;
-    assert_eq!(out, vec![1, 2, 3]);
+    assert_eq!(out, vec![1, 2]);
 }
 
 #[tokio::test]
@@ -278,6 +280,24 @@ async fn interleave_many_round_robins_and_drops_exhausted() {
     .collect::<Vec<_>>()
     .await;
     assert_eq!(out, vec![1, 2, 3, 4, 5, 7]);
+
+    // Four streams, with the exhausted one in the middle: this pins the
+    // rotation *after* a removal. The three-stream case above cannot --
+    // removing from it happens to land on the same order either way, so a
+    // round-robin that skips a stream after `remove` still passes it.
+    let out = interleave_many(vec![
+        from_iter(vec![1, 5]),
+        from_iter(vec![2]),
+        from_iter(vec![3, 6]),
+        from_iter(vec![4, 7]),
+    ])
+    .collect::<Vec<_>>()
+    .await;
+    assert_eq!(
+        out,
+        vec![1, 2, 3, 4, 5, 6, 7],
+        "removing a stream must not skip the one that slid into its slot"
+    );
 }
 
 // ---------------------------------------------------------------------------

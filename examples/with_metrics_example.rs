@@ -12,7 +12,7 @@ async fn process_item(item: i32) -> Result<i32, Box<dyn Error + Send + Sync>> {
     let delay = 10 + (item % 5) * 20;
     tokio::time::sleep(Duration::from_millis(delay as u64)).await;
 
-    // Increased error probability from 5% (1/20) to 20% (1/5)
+    // Fail half the time, so the retry path has something to do.
     if thread_rng().gen_ratio(1, 2) {
         return Err("Random processing error".into());
     }
@@ -156,9 +156,9 @@ fn main() {
                         {
                             let mut m = metrics.lock().await;
                             m.record_processing_time(start.elapsed());
-                            if attempts > 0 {
-                                m.retries += attempts; // Record total retry attempts
-                            }
+                            // Retries are already counted, one `record_retry()`
+                            // per failed attempt below. Adding `attempts` here
+                            // as well double-counted every retry.
                         }
                         break;
                     }
@@ -374,7 +374,7 @@ fn main() {
 
         println!("\n=== Performance Summary ===");
         println!(
-            "🏆 Fastest throughput: Map operation ({:.2} items/sec)",
+            "Map throughput: {:.2} items/sec",
             map_data.throughput_items_per_sec()
         );
         println!(

@@ -152,7 +152,16 @@ async fn par_eval_map_parallel_equals_sequential() {
 
         let sequential: Vec<usize> = from_iter(input.clone()).map_rs2(|x| x * 2).collect().await;
         let parallel: Vec<usize> = from_iter(input)
-            .par_eval_map_rs2(4, |x| async move { x * 2 })
+            // Each future takes a different number of polls to finish. With
+            // futures that are ready on the first poll (as this test had)
+            // nothing can complete out of order, so an implementation that
+            // emitted in completion order passed just the same.
+            .par_eval_map_rs2(4, |x| async move {
+                for _ in 0..(x % 5) {
+                    tokio::task::yield_now().await;
+                }
+                x * 2
+            })
             .collect()
             .await;
 

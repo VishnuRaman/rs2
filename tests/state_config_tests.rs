@@ -149,6 +149,7 @@ async fn test_state_config_clone() {
         max_size: Some(1000),
         storage_type: StateStorageType::InMemory,
         custom_storage: None,
+        namespace: None,
     };
 
     let cloned_config = config.clone();
@@ -166,6 +167,7 @@ async fn test_state_config_debug() {
         max_size: Some(1000),
         storage_type: StateStorageType::InMemory,
         custom_storage: None,
+        namespace: None,
     };
 
     let debug_str = format!("{:?}", config);

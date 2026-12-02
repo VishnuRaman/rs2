@@ -24,8 +24,118 @@ use crate::{
     sample, scan, sliding_window, take, take_while, throttle, timeout, with_metrics,
     with_metrics_sized, zip_with, zip_with_index, BackpressureConfig, RS2Stream,
     chunk_n, eval_tap, group_within, metered, on_finalize, on_finalize_case, ExitCase,
+    from_iter,
     try_auto_backpressure_error, BackpressureError,
 };
+
+/// A spawned task that is cancelled if the awaiting future is dropped.
+///
+/// `tokio::spawn` detaches: dropping the `JoinHandle` leaves the task running.
+/// That would break the cancellation contract the rest of this crate keeps —
+/// dropping a stream stops its work — so the handle is aborted on drop.
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl<T> std::future::Future for AbortOnDrop<T> {
+    type Output = T;
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<T> {
+        let handle = self.0.as_mut().expect("polled after completion");
+        match Pin::new(handle).poll(cx) {
+            std::task::Poll::Ready(Ok(v)) => {
+                self.0 = None; // completed: nothing left to abort
+                std::task::Poll::Ready(v)
+            }
+            std::task::Poll::Ready(Err(e)) => {
+                self.0 = None;
+                std::panic::resume_unwind(e.into_panic())
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+/// Chunk a stream with an exponentially ramping batch size (1, 2, 4, .. up to
+/// [`MAP_PARALLEL_BATCH`]).
+///
+/// The ramp is what lets one dispatch policy serve both a short stream of
+/// expensive items (the first items go out alone, so they fan out across cores
+/// immediately) and a long stream of cheap ones (batches grow, amortising the
+/// blocking-pool hand-off).
+fn adaptive_batches<T>(s: RS2Stream<T>) -> RS2Stream<Vec<T>>
+where
+    T: Send + 'static,
+{
+    use async_stream::stream;
+    stream! {
+        futures_util::pin_mut!(s);
+        let mut target = 1usize;
+        loop {
+            // Wait for the first item of a batch...
+            let first = match s.next().await {
+                Some(item) => item,
+                None => break,
+            };
+            let mut buf: Vec<T> = Vec::with_capacity(target);
+            buf.push(first);
+
+            // ...then top it up ONLY with items that are already available.
+            // `target` is a cap, not a quota: waiting for a batch to fill held
+            // received items hostage on any live source (a queue, a channel, a
+            // Kafka topic) until later items happened to arrive.
+            let mut ended = false;
+            while buf.len() < target {
+                let polled = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(s.as_mut().poll_next(cx))
+                })
+                .await;
+                match polled {
+                    std::task::Poll::Ready(Some(item)) => buf.push(item),
+                    std::task::Poll::Ready(None) => {
+                        ended = true;
+                        break;
+                    }
+                    std::task::Poll::Pending => break,
+                }
+            }
+
+            yield buf;
+            target = (target * 2).min(MAP_PARALLEL_BATCH);
+            if ended {
+                break;
+            }
+        }
+    }
+    .boxed()
+}
+
+/// Largest batch the `map_parallel` family sends per `spawn_blocking` call.
+///
+/// Batch size ramps 1, 2, 4, 8, 16 and then holds. Two failure modes bracket
+/// this, both measured on 16 cores against the previous (non-parallel)
+/// implementation:
+///
+/// - One dispatch per item makes cheap work catastrophic: a hand-off to the
+///   blocking pool costs microseconds, so 2000 trivial items took 7.98ms
+///   against 599us for the old inline behaviour — a 13x regression.
+/// - A fixed batch starves short streams: 8 items at 60ms each all land in one
+///   batch of 16 and run serially, ~480ms, no parallelism at all.
+///
+/// Ramping serves both. Early items dispatch individually, so a short stream of
+/// expensive items fans out immediately; by the time a stream is long enough
+/// for dispatch overhead to matter, batches have grown to amortise it. Measured
+/// with the ramp: 2000 trivial items 571us (parity with the old inline path),
+/// 500 medium 280us (2.2x better), 100 heavy 3.17ms (3.6x better).
+const MAP_PARALLEL_BATCH: usize = 16;
 
 /// Extension trait providing RS2-like combinators on Streams
 pub trait RS2StreamExt: Stream + Sized + Unpin + Send + 'static {
@@ -60,6 +170,39 @@ pub trait RS2StreamExt: Stream + Sized + Unpin + Send + 'static {
         Self::Item: Send + 'static,
     {
         try_auto_backpressure_error(self.boxed(), buffer_size)
+    }
+
+    /// Like [`Self::par_eval_map_rs2`], but each future gets its **own task**.
+    ///
+    /// `par_eval_map_rs2` gives *concurrency*: it polls up to `concurrency`
+    /// futures from a single task, which is exactly right for I/O-bound work
+    /// and costs nothing extra. But a future that never yields — one doing CPU
+    /// work between awaits — runs to completion on the polling thread, so that
+    /// variant cannot parallelise CPU work no matter what concurrency you pass.
+    ///
+    /// This one spawns, giving *parallelism* across runtime workers. Measured
+    /// on 16 cores, 16 futures of 30ms CPU each: 480ms via `par_eval_map_rs2`
+    /// (fully serial) against 60ms here. For I/O-bound work the two are within
+    /// noise of each other, so prefer the cheaper `par_eval_map_rs2` there.
+    ///
+    /// Ordering is preserved, and cancellation behaves like the rest of the
+    /// crate: dropping the stream aborts the spawned tasks rather than leaving
+    /// them detached.
+    ///
+    /// For a *synchronous* CPU function, prefer
+    /// [`Self::map_parallel_with_concurrency_rs2`], which batches items onto
+    /// the blocking pool instead of spawning one task per item.
+    fn par_eval_map_spawned_rs2<O, F, Fut>(self, concurrency: usize, mut f: F) -> RS2Stream<O>
+    where
+        F: FnMut(Self::Item) -> Fut + Send + 'static,
+        Fut: Future<Output = O> + Send + 'static,
+        O: Send + 'static,
+        Self::Item: Send + 'static,
+    {
+        par_eval_map(self.boxed(), concurrency.max(1), move |x| {
+            let fut = f(x);
+            async move { AbortOnDrop(Some(tokio::spawn(fut))).await }
+        })
     }
 
     /// Map elements of the rs2_stream with a function
@@ -179,16 +322,27 @@ pub trait RS2StreamExt: Stream + Sized + Unpin + Send + 'static {
         // the polling thread: `buffered` then interleaves futures that have
         // nothing left to interleave. Measured on 8 x 100ms of CPU work across
         // 16 cores: 800ms before, 108ms after, against a 800ms serial baseline.
-        self.par_eval_map_rs2(concurrency.max(1), move |x| {
-            let f = f.clone();
-            async move {
-                tokio::task::spawn_blocking(move || f(x))
+        //
+        // Items are dispatched in BATCHES. A `spawn_blocking` hand-off costs a
+        // few microseconds, so one dispatch per item is catastrophic when the
+        // work per item is cheap: 2000 trivial items measured 599us dispatched
+        // inline versus 7.98ms one-at-a-time. Batching amortises the hand-off
+        // while keeping enough chunks in flight for the pool to load-balance.
+        let concurrency = concurrency.max(1);
+        adaptive_batches(self.boxed())
+            .par_eval_map_rs2(concurrency, move |batch: Vec<Self::Item>| {
+                let f = f.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        batch.into_iter().map(|x| f(x)).collect::<Vec<O>>()
+                    })
                     .await
                     // Re-raise a panic from the user's closure, which is what
                     // would happen if it ran inline.
                     .expect("map_parallel closure panicked")
-            }
-        })
+                }
+            })
+            .flat_map_rs2(from_iter)
     }
 
     /// Filter elements of the rs2_stream with a predicate
@@ -498,12 +652,12 @@ pub trait RS2StreamExt: Stream + Sized + Unpin + Send + 'static {
         skip(self.boxed(), n)
     }
 
-    /// Select between this rs2_stream and another rs2_stream based on which one produces a value first
+    /// Merge this stream with another, emitting values as they arrive and
+    /// preferring this one when both are ready.
     ///
-    /// This combinator emits values from whichever rs2_stream produces a value first.
-    /// Once a value is received from one rs2_stream, the other rs2_stream is cancelled.
-    /// If either rs2_stream completes (returns None), the combinator switches to the other rs2_stream exclusively.
-    /// Emit from whichever stream produces a value first
+    /// Neither stream is cancelled: when one ends, the other continues alone.
+    /// The preference is strict, so a receiver that is always ready starves
+    /// `other`; use [`merge_rs2`](Self::merge_rs2) for a fair interleaving.
     fn race_rs2(self, other: RS2Stream<Self::Item>) -> RS2Stream<Self::Item>
     where
         Self::Item: Send + 'static,

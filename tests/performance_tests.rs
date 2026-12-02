@@ -13,7 +13,7 @@ use tokio::time::sleep;
 async fn test_rate_limit_backpressure_enforces_items_per_window() {
     // 5 items per 100ms, 12 items: burst of 5 at t=0, 5 at t=100, 2 at t=200.
     // The old version of this function took (stream, capacity) and did no
-    // rate limiting at all — it was auto_backpressure_block under a
+    // rate limiting at all — it was a plain bounded buffer under a
     // misleading name.
     let start = tokio::time::Instant::now();
     let out: Vec<(u64, u64)> = rate_limit_backpressure(
@@ -102,7 +102,15 @@ async fn test_tick() {
 
 #[tokio::test]
 async fn test_par_eval_map() {
-    let result = par_eval_map(from_iter(vec![1, 2, 3, 4, 5]), 2, |n| async move { n * 2 })
+    // Earlier items take MORE polls to finish, so a completion-ordered
+    // implementation would emit them last. Instantly-ready futures cannot
+    // tell the two apart.
+    let result = par_eval_map(from_iter(vec![1, 2, 3, 4, 5]), 2, |n| async move {
+        for _ in 0..(6 - n) {
+            tokio::task::yield_now().await;
+        }
+        n * 2
+    })
         .collect::<Vec<_>>()
         .await;
     // Exact order: this is the ordered variant. The old test sorted first

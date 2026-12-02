@@ -62,6 +62,40 @@ async fn main() {
     let meta = connector.to_sink(from_iter(events), produce_cfg.clone()).await.unwrap();
     println!("  produced {} messages, {} bytes\n", meta.messages_produced, meta.bytes_sent);
 
+    println!("=== to_sink_with_errors: undeliverable items come back ===");
+    // `to_sink` logs a failed send and carries on, so an item the broker
+    // refuses just disappears while the call still returns Ok -- the only hint
+    // is `messages_produced` coming back short. This is the producer-side
+    // counterpart to `from_source_with_errors`: failures are handed back with
+    // the item intact, so you can retry them or dead-letter them.
+    let mut batch: Vec<Event> = (10..13)
+        .map(|seq| Event { user_id: format!("u{}", seq % 2), seq })
+        .collect();
+    // Past librdkafka's 1 MB default limit, so the broker never sees it.
+    batch.push(Event { user_id: "X".repeat(2_000_000), seq: 99 });
+
+    let report = connector
+        .to_sink_with_errors(from_iter(batch), produce_cfg.clone())
+        .await
+        .unwrap();
+
+    println!(
+        "  delivered {}, failed {}",
+        report.metadata.messages_produced,
+        report.failure_count()
+    );
+    for failure in &report.failures {
+        // `failure.item` is the original value, not a copy of the bytes.
+        println!("    seq {} undelivered: {}", failure.item.seq, failure.error);
+    }
+    if report.all_delivered() {
+        println!("  nothing to retry");
+    } else {
+        // A real pipeline would retry these or route them to a dead-letter
+        // topic. Nothing was lost, so either is possible.
+        println!("  {} item(s) recoverable for retry\n", report.failure_count());
+    }
+
     println!("=== from_source_with_errors: decode failures are visible ===");
     // `from_source` yields bare `T` and must silently skip anything it cannot
     // decode. This variant yields Result so you can see and count failures.
@@ -104,6 +138,7 @@ fn explain() {
     println!("This example demonstrates:");
     println!("  KafkaConfig::key_field          partition key from a named JSON field");
     println!("  from_source_with_errors()       decode failures as Err instead of silently skipped");
+    println!("  to_sink_with_errors()           undeliverable items handed back, not dropped");
     println!("  from_source_manual_commit()     stream + CommitHandle");
     println!("  CommitHandle::commit_sync()     commit and wait for the broker");
     println!("  topic_metadata() / fetch_metadata()  real broker state, not placeholders");

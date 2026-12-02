@@ -1,1298 +1,442 @@
-# RS2: Rust Streaming Library
+# RS2
 
-**RS2** is a high-performance, async streaming library for Rust that combines the ergonomics of reactive streams with reliability features. Built for applications that demand both developer productivity and operational excellence.
-
-**RS2 is also a stateful streaming library** with built-in state management capabilities, enabling complex stateful operations like session tracking, deduplication, windowing, and real-time analytics without external dependencies.
-
-## 🚀 Why RS2?
-
-**Scaling Performance**: While RS2 has modest sequential overhead (1.6x vs futures-rs, comparable to tokio-stream), it delivers parallel performance with **near-linear scaling up to 16+ cores** and **7.8-8.5x speedup** for I/O-bound workloads.
-
-**Reliability**: Unlike basic streaming libraries, RS2 includes built-in **automatic backpressure**, **retry policies with exponential backoff**, **circuit breakers**, **timeout handling**, and **resource management** - eliminating the need to manually implement these critical patterns.
-
-**Stateful Stream Processing**: RS2 provides **built-in state management** with support for stateful operations like deduplication, windowing, session tracking, and real-time analytics. No external state stores required - everything is handled internally with configurable storage backends.
-
-**Effortless Parallelization**: Transform any sequential stream into parallel processing with a single method call. RS2's `par_eval_map_rs2()` automatically handles concurrency, ordering, and error propagation.
-
-**External streaming frameworks Integration**: First-class connector system for Kafka, and custom systems with health checks, metrics, and automatic retry logic built-in.
-
-## 🎯 Quick Start Examples
-
-**See RS2 in action with these examples:**
-
-### 🚀 [Parallel Processing Comprehensive](examples/parallel_processing_comprehensive.rs)
-**Understanding RS2's parallel processing capabilities:**
-- **Sequential vs Parallel Performance Comparison** - See actual speedup numbers
-- **Ordered vs Unordered Processing** - Learn when to use each approach
-- **Mixed Workload Processing** - CPU + I/O bound tasks
-- **Pipeline Processing** - Multiple parallel stages
-- **Adaptive Concurrency** - Test different concurrency levels
-- **Error Handling** - How errors work in parallel operations
-- **Resource Management** - Backpressure and memory management
-- **Real-World Scenarios** - E-commerce order processing
-
-```bash
-cargo run --example parallel_processing_comprehensive
-```
-
-### 📊 [Real-Time Analytics Pipeline](examples/real_time_analytics_pipeline.rs)
-**Stateful streaming analytics system:**
-- **Session Management** - Track user sessions with timeouts
-- **User Metrics Aggregation** - Real-time user behavior analytics
-- **Page Analytics** - Group by page URL for insights
-- **Event Pattern Detection** - Detect conversion funnels and error patterns
-- **Error Rate Monitoring** - Throttled error alerting
-- **Real-Time Metrics Windows** - Sliding window analytics
-- **Event Deduplication** - Remove duplicate events
-- **Complex Analytics Pipeline** - Multi-stage processing with alerts
-
-```bash
-cargo run --example real_time_analytics_pipeline
-```
-
-**These examples demonstrate RS2's capabilities - from basic parallel processing to complex stateful analytics pipelines. Understanding how to build streaming applications!**
-
-# RS2 Performance Benchmarks
-
-*Based on Criterion.rs benchmarks on test hardware*
-
-## Basic Operations Performance
-
-| **Operation** | **1K Items** | **10K Items** | **100K Items** | **1M Items** | **Throughput (1K)** |
-|---------------|--------------|---------------|----------------|--------------|-------------------|
-| **Map/Filter** | 4.05-4.15 µs | 38.73-38.75 µs | 393.94-394.84 µs | 4.04-4.07 ms | ~247K items/sec |
-| **Fold** | 2.69-2.70 µs | 26.81-26.90 µs | 269.63-270.28 µs | 2.68-2.69 ms | ~357K items/sec |
-| **Chunk Process** | 4.21-4.97 µs | 34.44-34.55 µs | 345.44-345.64 µs | 3.60-3.96 ms | ~260K items/sec |
-
-## Async Operations Performance
-
-| **Operation** | **1K Items** | **10K Items** | **50K Items** | **Throughput (1K)** |
-|---------------|--------------|---------------|---------------|-------------------|
-| **Eval Map** | 20.08-20.13 µs | 201.35-201.94 µs | 1.01-1.02 ms | ~50K items/sec |
-
-## Parallel Processing Performance
-
-### I/O Simulation (200 items)
-
-| **Concurrency** | **Sequential** | **Parallel Ordered** | **Parallel Unordered** | **Speedup Factor** |
-|-----------------|----------------|---------------------|----------------------|-------------------|
-| **8 cores** | 4.07s | 530ms | 530ms | 7.7x |
-| **16 cores** | 4.07s | 281ms | 282ms | 14.5x |
-| **32 cores** | 4.07s | 160ms | 160ms | 25.4x |
-| **64 cores** | 4.07s | 99ms | 99ms | 41.1x |
-
-### Light CPU Workloads (2000 items)
-
-| **Concurrency** | **Sequential** | **Parallel Ordered** | **Parallel Unordered** | **Speedup Factor** |
-|-----------------|----------------|---------------------|----------------------|-------------------|
-| **2 cores** | 7.06µs | 3.18ms | 3.15ms | 0.004x |
-| **4 cores** | 7.06µs | 1.79ms | 1.78ms | 0.004x |
-
-### Medium CPU Workloads (500 items)
-
-| **Concurrency** | **Sequential** | **Parallel Ordered** | **Parallel Unordered** | **Speedup Factor** |
-|-----------------|----------------|---------------------|----------------------|-------------------|
-| **2 cores** | 563µs | 743µs | 732µs | 0.76x |
-| **4 cores** | 563µs | 750µs | 733µs | 0.75x |
-| **8 cores** | 563µs | 778µs | 797µs | 0.72x |
-
-### Heavy CPU Workloads (100 items)
-
-| **Concurrency** | **Sequential** | **Parallel Ordered** | **Parallel Unordered** | **Speedup Factor** |
-|-----------------|----------------|---------------------|----------------------|-------------------|
-| **2 cores** | 9.98ms | 10.77ms | 10.91ms | 0.93x |
-| **4 cores** | 9.98ms | 10.83ms | 10.83ms | 0.92x |
-| **8 cores** | 9.98ms | 10.82ms | 10.72ms | 0.93x |
-| **16 cores** | 9.98ms | 10.56ms | 10.42ms | 0.96x |
-
-### Variable Workloads (400 items)
-
-| **Concurrency** | **Sequential** | **Parallel Ordered** | **Parallel Unordered** | **Speedup Factor** |
-|-----------------|----------------|---------------------|----------------------|-------------------|
-| **4 cores** | 676µs | 1.07ms | 1.02ms | 0.63x |
-| **8 cores** | 676µs | 1.01ms | 1.01ms | 0.67x |
-| **16 cores** | 676µs | 995µs | 991µs | 0.68x |
-
-### Parallel Scaling Analysis
-
-#### Heavy CPU Scaling (100 items)
-
-| **Cores** | **Time** | **vs Sequential** |
-|-----------|----------|-------------------|
-| **1** | 9.80ms | 1.00x |
-| **2** | 10.64ms | 0.92x |
-| **4** | 10.76ms | 0.91x |
-| **8** | 10.53ms | 0.93x |
-| **16** | 10.27ms | 0.95x |
-| **32** | 10.01ms | 0.98x |
-
-#### I/O Simulation Scaling (200 items)
-
-| **Cores** | **Time** | **vs Sequential** |
-|-----------|----------|-------------------|
-| **1** | 2.04s | 1.00x |
-| **2** | 1.03s | 1.98x |
-| **4** | 545ms | 3.74x |
-| **8** | 286ms | 7.12x |
-| **16** | 160ms | 12.7x |
-| **32** | 99ms | 20.6x |
-
-#### Variable Workload Scaling (400 items)
-
-| **Cores** | **Time** | **vs Sequential** |
-|-----------|----------|-------------------|
-| **1** | 168µs | 1.00x |
-| **2** | 348µs | 0.48x |
-| **4** | 256µs | 0.66x |
-| **8** | 241µs | 0.70x |
-| **16** | 207µs | 0.81x |
-| **32** | 195µs | 0.86x |
-
-### Concurrency Optimization
-
-#### I/O-Bound Concurrency (200 items)
-
-| **Concurrency** | **Time** | **vs Sequential** |
-|-----------------|----------|-------------------|
-| **1** | 3.05s | 1.00x |
-| **2** | 1.53s | 1.99x |
-| **4** | 781ms | 3.91x |
-| **8** | 406ms | 7.51x |
-| **16** | 219ms | 13.9x |
-| **32** | 129ms | 23.6x |
-| **64** | 83ms | 36.7x |
-
-#### CPU-Bound Concurrency (100 items)
-
-| **Concurrency** | **Time** | **vs Sequential** |
-|-----------------|----------|-------------------|
-| **1** | 14.89ms | 1.00x |
-| **2** | 16.57ms | 0.90x |
-| **4** | 16.74ms | 0.89x |
-| **8** | 16.50ms | 0.90x |
-| **16** | 16.10ms | 0.93x |
-
-### Map Parallel Functions
-
-#### Light CPU (2000 items)
-
-| **Method** | **Time** | **vs Sequential** |
-|------------|----------|-------------------|
-| **Sequential** | 5.98µs | 1.00x |
-| **Map Parallel** | 460µs | 0.013x |
-| **Map Parallel (2 cores)** | 3.14ms | 0.002x |
-| **Map Parallel (4 cores)** | 1.77ms | 0.003x |
-
-#### Medium CPU (500 items)
-
-| **Method** | **Time** | **vs Sequential** |
-|------------|----------|-------------------|
-| **Sequential** | 573µs | 1.00x |
-| **Map Parallel** | 742µs | 0.77x |
-| **Map Parallel (2 cores)** | 792µs | 0.72x |
-| **Map Parallel (4 cores)** | 742µs | 0.77x |
-| **Map Parallel (8 cores)** | 749µs | 0.76x |
-
-#### Heavy CPU (100 items)
-
-| **Method** | **Time** | **vs Sequential** |
-|------------|----------|-------------------|
-| **Sequential** | 9.78ms | 1.00x |
-| **Map Parallel** | 10.41ms | 0.94x |
-| **Map Parallel (2 cores)** | 10.81ms | 0.90x |
-| **Map Parallel (4 cores)** | 10.72ms | 0.91x |
-| **Map Parallel (8 cores)** | 10.64ms | 0.92x |
-| **Map Parallel (16 cores)** | 10.36ms | 0.94x |
-
-### Map Parallel vs Par Eval Map (200 items)
-
-| **Method** | **Time** | **vs Sequential** |
-|------------|----------|-------------------|
-| **Sequential** | 19.99ms | 1.00x |
-| **Map Parallel** | 21.60ms | 0.93x |
-| **Map Parallel (concurrency)** | 21.48ms | 0.93x |
-| **Par Eval Map** | 21.59ms | 0.93x |
-| **Par Eval Map (unordered)** | 21.46ms | 0.93x |
-
-## Performance Characteristics
-
-### **Optimized Operations**
-- **Deduplication**: Fastest at ~4.7M items/sec
-- **Windowing**: High performance at ~7.6M items/sec
-- **Group By**: Efficient at ~3.1M items/sec
-
-### **Core Operations**
-- **Stateful Map/Filter**: ~1.53-1.56M items/sec
-- **Stateful Fold**: ~1.59M items/sec
-- **Join operations**: ~658K items/sec
-
-### **Resource Management**
-- **Core operations**: Optimized by removing resource tracking overhead
-- **Stateful operations**: Selective resource tracking maintains safety
-- **Storage operations**: In-memory storage optimized, custom storage maintains performance
-- **High cardinality**: Controlled degradation (22x slowdown) vs system failure
-
-### **Performance Trade-offs**
-- **Sequential operations**: Maximum performance (no resource overhead)
-- **Stateful operations**: Resource-safe where needed
-- **Overall**: Balanced performance and safety across use cases
-
-## Benchmark Methodology
-
-- **Hardware**: Test hardware specifications
-- **Tool**: Criterion.rs with 100 samples per benchmark
-- **Warmup**: 3 seconds warmup period
-- **Outliers**: Outliers detected and reported (typically 1-27% of samples)
-- **Statistical significance**: p < 0.05 for all reported improvements
-- **Resource Management**: Selective resource tracking (disabled on core operations for performance)
-
-## Performance Notes
-
-- **Resource optimization**: Core operations optimized by removing resource tracking overhead
-- **Stateful operations**: Maintain resource safety where needed with minimal performance impact
-- **Deduplication**: Most improved operation
-- **Windowing/Joins**: Resource management requirements maintained
-- **Storage**: In-memory storage optimized, custom storage maintains performance
-- **High cardinality**: Graceful degradation (22x slowdown) vs system failure
-- **Overall**: Balanced improvements across operations with controlled trade-offs where safety is needed
-
-*These benchmarks represent actual performance on the test hardware. Results may vary based on system configuration and workload characteristics.*
-
-# RS2 Stateful Operations Performance
-
-*Based on Criterion.rs benchmarks on test hardware*
-
-## Stateful Operations Performance
-
-| **Operation** | **1K Items** | **10K Items** | **Throughput (1K)** | **Notes** |
-|---------------|--------------|---------------|-------------------|-----------|
-| **Stateful Map** | 653.54-655.34 µs | 6.4788-6.4863 ms | ~1.53M items/sec | Standard stateful operation |
-| **Stateful Filter** | 638.71-640.32 µs | 6.4290-6.4758 ms | ~1.56M items/sec | Similar to stateful map |
-| **Stateful Fold** | 629.79-630.10 µs | 6.2187-6.2300 ms | ~1.59M items/sec | Most efficient stateful operation |
-| **Stateful Window** | 131.47-131.94 µs | 1.2135-1.2191 ms | ~7.6M items/sec | Highly optimized |
-| **Stateful Join** | 759.11-761.31 µs (500 items) | 2.2078-2.2149 ms (1K items) | ~658K items/sec | Complex operation |
-| **Stateful Group By** | 159.22-160.18 µs (500 items) | 255.12-255.42 µs (1K items) | ~3.1M items/sec | Efficient grouping |
-
-## Specialized Stateful Operations
-
-| **Operation** | **1K Items** | **10K Items** | **Throughput (1K)** | **Use Case** |
-|---------------|--------------|---------------|-------------------|--------------|
-| **Stateful Deduplicate** | 212.65-213.14 µs | 1.8903-1.8989 ms | ~4.7M items/sec | Remove duplicates |
-| **Stateful Throttle** | 466.61-468.10 µs | 4.4923-4.4998 ms | ~2.14M items/sec | Rate limiting |
-| **Stateful Session** | 463.59-466.12 µs | 4.6182-4.6219 ms | ~2.15M items/sec | Session tracking |
-
-## Storage Performance Comparison
-
-| **Storage Type** | **1K Items** | **10K Items** | **Performance** |
-|------------------|--------------|---------------|-----------------|
-| **In-Memory** | 670.86-673.17 µs | 6.4952-6.5164 ms | Baseline |
-| **Custom Storage** | 513.22-515.54 µs | 5.1436-5.1601 ms | ~22% faster |
-
-## Cardinality Impact
-
-| **Cardinality** | **1K Items** | **10K Items** | **Performance Impact** |
-|-----------------|--------------|---------------|----------------------|
-| **Low Cardinality** | 669.18-671.55 µs | 6.4367-6.4516 ms | Baseline performance |
-| **High Cardinality** | 664.73-669.03 µs | 142.89-143.85 ms | Significant degradation at scale |
-
-**Note**: High cardinality shows predictable performance degradation rather than system failure, with 22x slowdown at 10K items being controlled and stable.
-
-## Performance Characteristics
-
-### **Efficient Operations**
-- **Windowing**: Fastest at ~8.4M items/sec
-- **Group By**: Efficient at ~3.2M items/sec  
-- **Deduplication**: High throughput at ~4.7M items/sec
-
-### **Standard Operations**
-- **Stateful Map/Filter**: ~1.56M items/sec
-- **Stateful Fold**: ~1.63M items/sec
-- **Join operations**: ~732K items/sec (complex operation)
-
-### **Resource Management**
-- **Memory tracking**: Enabled for all stateful operations
-- **Automatic cleanup**: Prevents memory leaks
-- **Cardinality protection**: Graceful degradation under load
-
-*Performance measurements based on Criterion.rs benchmarks. Results may vary based on hardware and workload characteristics.*
-
-## Benchmark Hardware & Methodology
-
-- **Measurement Tool**: Criterion.rs statistical benchmarking
-- **Test Data**: Synthetic events with realistic payloads
-- **Runs**: 100 iterations per benchmark for statistical accuracy
-- **Environment**: Standard development hardware
-
-## Performance Variability Notes
-
-Performance can vary by ±0.5-2.5% between runs, as shown in the benchmark change percentages. All measurements represent statistically significant results with outlier detection.
-
-*Benchmark results last updated: 2025-01-21 (after resource management optimizations)*
-
-RS2 is optimized for the 95% of use cases where **developer productivity**, **operational reliability**, and **parallel performance** matter more than raw sequential speed. Suitable for microservices, data pipelines, API gateways, and any application requiring stream processing.
-
-## High Cardinality Protection - Already Built-In ✅
-
-The benchmark results demonstrate that RS2 handles high cardinality gracefully:
-
-| **Cardinality Type** | **1K Items** | **10K Items** | **Actual Impact** |
-|---------------------|-------------|--------------|-------------------|
-| **Low Cardinality** | 658.31 µs | 6.49 ms | Baseline performance |
-| **High Cardinality** | 612.29 µs | 143.36 ms | **Controlled degradation** |
-
-### What This Actually Means:
-
-**✅ High Cardinality Protection Works:**
-- At **1K items**: High cardinality is actually **7% faster** (612µs vs 658µs)
-- At **10K items**: Performance degrades **predictably** rather than crashing
-- The 22x slowdown is **controlled** - the system doesn't fail or run out of memory
-
-**✅ Built-in Safeguards:**
-- **Memory bounds**: The system handles 10K unique keys without failure
-- **Graceful degradation**: Performance reduces predictably, doesn't crash
-- **No memory leaks**: System completes processing even with high cardinality
-
-### The Real Story:
-
-RS2's state management **already includes** the protection mechanisms needed:
-- **Bounded memory usage** prevents OOM
-- **Cleanup strategies** handle large key sets
-- **Predictable performance** even under stress
-
-So the benchmark actually **validates** that RS2's high cardinality protection works as designed - it gracefully handles the load while maintaining system stability.
-
-## Features
-
-- **Functional API**: Chain operations together in a fluent, functional style
-- **Backpressure Handling**: Built-in support for handling backpressure with configurable strategies
-- **Resource Management**: Safe resource acquisition and release with bracket patterns
-- **Error Handling**: Error handling with retry policies
-- **Parallel Processing**: Process stream elements in parallel with bounded concurrency
-- **Time-based Operations**: Throttling, debouncing, sampling, and timeouts
-- **Transformations**: Stream transformation operations
-- **Stateful Operations**: Built-in state management for deduplication, windowing, session tracking, and real-time analytics
-- **Media Streaming**: Media streaming with codec, chunk processing, and priority-based delivery ([documentation](MEDIA_STREAMING.md))
-
-### Stateful Stream Processing
-
-RS2 provides stateful stream processing capabilities:
-
-- **Stateful Deduplication**: Remove duplicate events based on configurable keys with automatic cleanup
-- **Sliding Windows**: Time-based and count-based windowing for real-time analytics
-- **Session Management**: Track user sessions with configurable timeouts and state persistence
-- **Stateful Group By**: Group events by key with automatic state management and cleanup
-- **Stateful Joins**: Join multiple streams with correlation state management
-- **Stateful Throttling**: Rate limiting with per-key state tracking
-- **Configurable Storage**: In-memory and custom storage backends with TTL support
-- **High Cardinality Protection**: Built-in safeguards for handling large numbers of unique keys
-
-### State Configuration
-
-RS2 provides flexible state configuration with predefined presets and custom options:
-
-```rust
-use rs2::state::{StateConfigs, StateConfigBuilder};
-
-// Predefined configurations
-let session_config = StateConfigs::session();        // 30min TTL, 5min cleanup
-let high_perf_config = StateConfigs::high_performance(); // 1hr TTL, 1min cleanup
-let short_lived_config = StateConfigs::short_lived();    // 5min TTL, 30s cleanup
-let long_lived_config = StateConfigs::long_lived();      // 7day TTL, 1hr cleanup
-
-// Custom configuration
-let custom_config = StateConfigBuilder::new()
-    .ttl(Duration::from_secs(3600))
-    .cleanup_interval(Duration::from_secs(300))
-    .max_size(50000)
-    .custom_storage(my_custom_storage)
-    .build()
-    .unwrap();
-```
-
-For comprehensive state management documentation, see [docs/state_management.md](docs/state_management.md).
-
-### Advanced Analytics
-
-RS2 provides advanced analytics capabilities for real-time data processing:
-
-- **Time-based Windowed Aggregations**: Process events in configurable time windows with watermark semantics
-- **Stream Joins with Time Windows**: Join multiple streams using time-based correlation windows
-- **Custom Time Semantics**: Configurable watermark delays and allowed lateness for out-of-order events
-- **Resource-aware Processing**: Automatic memory tracking and cleanup for large window operations
-
-#### Available Methods
-
-- `window_by_time_rs2(config, timestamp_fn)` - Create time-based windows from timestamped events
-- `join_with_time_window_rs2(other, config, timestamp_fn1, timestamp_fn2, join_fn, key_selector)` - Join streams with time windows
-
-#### Example: Advanced Analytics
-
-For examples of advanced analytics, see [examples/advanced_analytics_example.rs](examples/advanced_analytics_example.rs). This example demonstrates:
-
-- **Time-based windowed aggregations** for user behavior analysis
-- **Stream joins with time windows** for enriching events with profile data
-- **System monitoring** with real-time metrics aggregation
-- **Custom window configurations** with watermark and lateness handling
-
-```rust
-// This example demonstrates:
-// - Time-based windowed aggregations with custom time semantics
-// - Stream joins with time windows for event enrichment
-// - Real-world user behavior analysis scenarios
-// - System monitoring with time-based metrics
-// See the full code at examples/advanced_analytics_example.rs
-```
-
-## Resource Management
-
-RS2 provides **resource management** for all streaming operations. This includes:
-
-- **Memory usage tracking**: All stateful and queue operations automatically track memory allocation and deallocation, giving you accurate metrics for monitoring and alerting.
-- **Circuit breaking**: If memory usage or buffer overflows exceed configurable thresholds, RS2 can trip a circuit breaker to prevent system overload.
-- **Automatic cleanup**: Periodic and emergency cleanup routines help prevent memory leaks and keep your application healthy.
-- **Global resource manager**: Access the global resource manager via `get_global_resource_manager()` for custom tracking or metrics.
-
-### How It Works
-
-- **Stateful operations** (e.g., group by, window, join, deduplication) and **queue operations** automatically call the resource manager to track memory allocation and deallocation as items are added or removed.
-- **Backpressure and buffer overflow** events are tracked and can trigger circuit breaking if thresholds are exceeded.
-- **Custom resource management** is available for advanced use cases.
-
-#### Example: Custom Resource Tracking
-
-```rust
-use rs2_stream::resource_manager::get_global_resource_manager;
-
-let resource_manager = get_global_resource_manager();
-
-// Track allocation of a custom resource (e.g., 4096 bytes)
-resource_manager.track_memory_allocation(4096).await?;
-
-// ... use the resource ...
-
-// Track deallocation when done
-resource_manager.track_memory_deallocation(4096).await;
-```
-
-#### Configuration
-
-You can customize resource management thresholds and behavior via `ResourceConfig`:
-
-```rust
-use rs2_stream::resource_manager::ResourceConfig;
-
-let config = ResourceConfig {
-    max_memory_bytes: 512 * 1024 * 1024, // 512MB
-    max_keys: 50_000,
-    memory_threshold_percent: 75,
-    buffer_overflow_threshold: 5_000,
-    cleanup_interval: std::time::Duration::from_secs(60),
-    emergency_cleanup_threshold: 90,
-};
-```
-
-For most users, the default configuration is sufficient.
-
-#### Resource Management Examples
-
-For examples of resource management, see [examples/resource_management_example.rs](examples/resource_management_example.rs). This example demonstrates:
-
-- **Basic resource tracking** with memory usage monitoring
-- **Circuit breaking** with configurable resource limits
-- **Custom resource configuration** for different use cases
-- **Resource cleanup and monitoring** with metrics collection
-- **Global resource manager usage** across multiple operations
-
-```rust
-// This example demonstrates:
-// - Memory tracking and circuit breaking
-// - Custom resource configurations
-// - Monitoring and cleanup strategies
-// - Global resource manager patterns
-// See the full code at examples/resource_management_example.rs
-```
-
-## Installation
-
-Add RS2 to your `Cargo.toml`:
+Async streaming for Rust, with keyed state, backpressure strategies, and
+resource safety built in.
 
 ```toml
 [dependencies]
-rs2-stream = "0.3.3"
+rs2-stream = "0.4"
 ```
 
-## Basic Usage
-
-For basic usage examples, see [examples/basic_usage.rs](examples/basic_usage.rs).
+RS2 streams are `RS2Stream<T>` — a boxed `Stream` — and the operators arrive as
+extension traits, so you call them as methods. Every operator is suffixed
+`_rs2` to avoid colliding with `StreamExt`.
 
 ```rust
-// This example demonstrates basic stream creation and transformation
-// See the full code at examples/basic_usage.rs
+use rs2_stream::rs2::*;
+
+let total: i32 = from_iter(1..=10)
+    .filter_rs2(|n| n % 2 == 0)
+    .map_rs2(|n| n * 10)
+    .fold_rs2(0, |acc, n| async move { acc + n })
+    .await;
+assert_eq!(total, 300);
 ```
 
-## Real-World Example: Processing a Stream of Users
+**What RS2 adds on top of plain async iteration:** keyed stateful operators
+with pluggable storage, bounded buffering with an overflow policy,
+bracket-style resource release with exit cases, schema validation, and
+connectors. `RS2Stream<T>` is boxed, so each stage costs a heap allocation and
+a dynamic dispatch — real on trivial synchronous work, and invisible once the
+work is I/O-bound. See [Performance](#performance).
 
-For a more complex example that processes a stream of users, demonstrating several RS2 features, see [examples/processing_stream_of_users.rs](examples/processing_stream_of_users.rs).
+---
 
-```rust
-// This example demonstrates:
-// - Creating streams from async functions
-// - Applying backpressure
-// - Filtering and transforming streams
-// - Grouping elements by key
-// - Parallel processing with bounded concurrency
-// - Timeout handling
-// See the full code at examples/processing_stream_of_users.rs
+## Contents
+
+- [Creating streams](#creating-streams)
+- [Transforming](#transforming)
+- [Slicing](#slicing)
+- [Chunking and grouping](#chunking-and-grouping)
+- [Combining](#combining)
+- [Time](#time)
+- [Parallelism](#parallelism)
+- [Backpressure](#backpressure)
+- [Errors and retries](#errors-and-retries)
+- [Resource safety](#resource-safety)
+- [Collecting and metrics](#collecting-and-metrics)
+- [Schema validation](#schema-validation)
+- [Stateful operations](#stateful-operations)
+- [Analytics](#analytics)
+- [Pipes](#pipes)
+- [Queues](#queues)
+- [Connectors](#connectors)
+- [Performance](#performance)
+
+---
+
+## Creating streams
+
+These are free functions in `rs2_stream::rs2`, not methods.
+
+| Method | What it does | Example |
+|---|---|---|
+| `empty` | A stream with no elements | [tick_rs_example](examples/tick_rs_example.rs) |
+| `emit` | A stream of exactly one element | [stream_creation_basic](examples/stream_creation_basic.rs) |
+| `emit_after` | One element, after a delay | [stream_creation_async](examples/stream_creation_async.rs) |
+| `from_iter` | A stream from any `IntoIterator` | [basic_usage](examples/basic_usage.rs) |
+| `eval` | One element from a future | [stream_creation_async](examples/stream_creation_async.rs) |
+| `repeat` | One value, forever | [stream_creation_infinite](examples/stream_creation_infinite.rs) |
+| `tick` | A value at a fixed interval | [tick_rs_example](examples/tick_rs_example.rs) |
+| `unfold` | Build a stream from a seed and a step function | [stream_creation_infinite](examples/stream_creation_infinite.rs) |
+
+## Transforming
+
+| Method | What it does | Example |
+|---|---|---|
+| `map_rs2` | Apply a function to each element | [basic_usage](examples/basic_usage.rs) |
+| `filter_rs2` | Keep elements matching a predicate | [basic_usage](examples/basic_usage.rs) |
+| `flat_map_rs2` | Map each element to a stream and flatten | [transformations_basic](examples/transformations_basic.rs) |
+| `scan_rs2` | Fold, emitting every intermediate accumulator | [accumulating_values](examples/accumulating_values.rs) |
+| `fold_rs2` | Reduce the stream to a single value | [accumulating_values](examples/accumulating_values.rs) |
+| `eval_map_rs2` | Apply an **async** function to each element, in order | [transformations_async](examples/transformations_async.rs) |
+| `eval_tap_rs2` | Run an async side effect per element, passing it through | [fs2_combinators](examples/fs2_combinators.rs) |
+| `for_each_rs2` | Run an async effect for every element, discarding output | [processing_elements](examples/processing_elements.rs) |
+| `distinct_until_changed_rs2` | Drop consecutive duplicates | [transformations_grouping](examples/transformations_grouping.rs) |
+| `distinct_until_changed_by_rs2` | Drop consecutive duplicates by a key function | [transformations_grouping](examples/transformations_grouping.rs) |
+
+## Slicing
+
+| Method | What it does | Example |
+|---|---|---|
+| `take_rs2` | First `n` elements | [transformations_slicing](examples/transformations_slicing.rs) |
+| `skip_rs2` | Discard the first `n` elements | [transformations_slicing](examples/transformations_slicing.rs) |
+| `take_while_rs2` | Elements until the predicate first fails | [transformations_slicing](examples/transformations_slicing.rs) |
+| `drop_while_rs2` | Discard elements until the predicate first fails | [transformations_slicing](examples/transformations_slicing.rs) |
+
+## Chunking and grouping
+
+| Method | What it does | Example |
+|---|---|---|
+| `chunk_rs2` | Fixed-size chunks; the final chunk may be short | [chunk_rs2_example](examples/chunk_rs2_example.rs) |
+| `chunk_n_rs2` | Fixed-size chunks, with control over whether a short final chunk is emitted | [fs2_combinators](examples/fs2_combinators.rs) |
+| `group_adjacent_by_rs2` | Group runs of adjacent elements sharing a key | [processing_stream_of_users](examples/processing_stream_of_users.rs) |
+| `group_within_rs2` | Chunks bounded by both a size and a time limit — whichever comes first | [fs2_combinators](examples/fs2_combinators.rs) |
+| `sliding_window_rs2` | A moving window of the last `n` elements | [sliding_window_example](examples/sliding_window_example.rs) |
+| `batch_process_rs2` | Process the stream in batches with an async function | [batch_process_example](examples/batch_process_example.rs) |
+
+## Combining
+
+| Method | What it does | Example |
+|---|---|---|
+| `merge_rs2` | Interleave two streams as elements become ready | [transformations_combining](examples/transformations_combining.rs) |
+| `merge_either_rs2` | Merge two differently-typed streams, tagging each side | [fs2_combinators](examples/fs2_combinators.rs) |
+| `zip_rs2` | Pair elements positionally; stops at the shorter stream | [transformations_combining](examples/transformations_combining.rs) |
+| `zip_with_rs2` | Zip, combining each pair with a function | [transformations_combining](examples/transformations_combining.rs) |
+| `zip_with_index_rs2` | Pair each element with its 0-based index | [fs2_combinators](examples/fs2_combinators.rs) |
+| `interleave_rs2` | Alternate strictly, stopping at the shorter stream | [fs2_combinators](examples/fs2_combinators.rs) |
+| `interleave_all_rs2` | Alternate, continuing with whichever stream is longer | [fs2_combinators](examples/fs2_combinators.rs) |
+| `interleave_many_rs2` | Round-robin across many streams, dropping them as they finish | [interleave_example](examples/interleave_example.rs) |
+| `race_rs2` | Merge two streams as items arrive, preferring the left when both are ready | [transformations_combining](examples/transformations_combining.rs) |
+| `par_join_rs2` | Flatten a stream of streams, running up to `n` concurrently | [processing_elements](examples/processing_elements.rs) |
+| `prefetch_rs2` | Read ahead into a buffer so the producer runs ahead of the consumer | [processing_stream_of_users](examples/processing_stream_of_users.rs) |
+
+## Time
+
+| Method | What it does | Example |
+|---|---|---|
+| `throttle_rs2` | Cap the rate, slowing the stream rather than dropping | [stream_lifecycle](examples/stream_lifecycle.rs) |
+| `metered_rs2` | Emit at a fixed minimum spacing | [fs2_combinators](examples/fs2_combinators.rs) |
+| `debounce_rs2` | Emit only after a quiet period — the last value wins | [timeout_operations](examples/timeout_operations.rs) |
+| `sample_rs2` | Emit the most recent value on a fixed tick | [timeout_operations](examples/timeout_operations.rs) |
+| `timeout_rs2` | Fail if the gap between elements exceeds a duration | [timeout_operations](examples/timeout_operations.rs) |
+| `interrupt_when_rs2` | Stop the stream when a future resolves | [fs2_combinators](examples/fs2_combinators.rs) |
+
+## Parallelism
+
+Picking the right one of these matters more than any other choice in the
+library — the wrong one can be **65x slower than doing nothing**. The rule:
+
+| Your work is... | Use | Why |
+|---|---|---|
+| **I/O-bound** (network, disk, sleep) | `par_eval_map_rs2` | Concurrency on one task is enough; 43x measured at concurrency 64 |
+| **CPU-bound and non-trivial** (hashing, parsing, compression) | `map_parallel_rs2` | Needs real threads; 7.5x measured vs sequential |
+| **CPU-bound but cheap** (arithmetic, field access) | nothing — leave it sequential | The thread hop costs ~65x the work itself |
+| CPU-bound, and you need to bound the threads | `map_parallel_with_concurrency_rs2` | Same, with a ceiling |
+| I/O-bound, order does not matter | `par_eval_map_unordered_rs2` | Results as they finish |
+| CPU-bound work written as `async` futures | `par_eval_map_spawned_rs2` | Each future gets its own task, so they run on separate worker threads; order is still preserved |
+
+`par_eval_map_rs2` on CPU-bound work is **not** parallel — it is concurrency on
+a single task, so it measures the same as sequential (22.97 ms vs 20.83 ms).
+
+| Method | What it does | Example |
+|---|---|---|
+| `par_eval_map_rs2` | Async function over `n` items concurrently, preserving order | [queue_message_processing](examples/queue_message_processing.rs) |
+| `par_eval_map_unordered_rs2` | As above, emitting results as they complete | [processing_elements](examples/processing_elements.rs) |
+| `par_eval_map_spawned_rs2` | As above, but each future runs on its own Tokio task | — |
+| `map_parallel_rs2` | CPU-bound function across all cores via the blocking pool | [parallel_mapping](examples/parallel_mapping.rs) |
+| `map_parallel_with_concurrency_rs2` | CPU-bound across cores, with an explicit concurrency cap | [parallel_mapping](examples/parallel_mapping.rs) |
+
+## Backpressure
+
+RS2 streams are pull-based, so a plain pipeline is **already** paced by its
+consumer — you do not need anything here to stop a producer running away. What
+these add is a *bounded buffer* so the producer can run ahead, plus a policy for
+what happens when it fills.
+
+`Block` is the do-nothing-special policy and is the same operation as
+[`prefetch_rs2`](#combining). The lossy policies are the ones you cannot get by
+pulling more slowly.
+
+| Method | What it does | Example |
+|---|---|---|
+| `auto_backpressure_rs2` | Bounded buffer, blocking the producer when it fills | [processing_stream_of_users](examples/processing_stream_of_users.rs) |
+| `auto_backpressure_with_rs2` | Bounded buffer with a chosen overflow policy: block, drop oldest, drop newest, or fail | [custom_backpressure](examples/custom_backpressure.rs) |
+| `try_auto_backpressure_error_rs2` | Yield `Err(BackpressureError)` instead of blocking or dropping | [backpressure_strategies](examples/backpressure_strategies.rs) |
+| `rate_limit_backpressure_rs2` | Rate-limit a `Result` stream to a number of items per interval | [rate_limit_backpressure_example](examples/rate_limit_backpressure_example.rs) |
+
+`Block` preserves every element but paces the producer; the dropping strategies
+are ~16x faster and lossy. That is the trade, measured:
+`Block` 230.45 ms vs `DropNewest` 14.21 ms for the same 20K-item workload.
+
+## Errors and retries
+
+These live on `RS2ResultStreamExt`, for streams of `Result<T, E>`.
+
+| Method | What it does | Example |
+|---|---|---|
+| `retry_rs2` | Retry a failing stream a fixed number of times | [error_handling](examples/error_handling.rs) |
+| `retry_with_policy_rs2` | Retry with a policy — immediate, fixed delay, or exponential backoff | [error_handling](examples/error_handling.rs) |
+| `recover_rs2` | Replace an error with a fallback value | [error_handling](examples/error_handling.rs) |
+| `or_else_rs2` | Replace an error with another stream | [error_handling](examples/error_handling.rs) |
+| `map_error_rs2` | Transform the error type | [error_handling](examples/error_handling.rs) |
+| `handle_error_with_rs2` | Switch to a fallback stream on the first error, ending the source | [error_handling](examples/error_handling.rs) |
+| `on_error_resume_next_rs2` | Skip failing elements and keep going | [error_handling](examples/error_handling.rs) |
+| `attempt_rs2` | Stop at the first error, keeping it | [error_handling](examples/error_handling.rs) |
+| `collect_ok_rs2` | Collect only the successes | [error_handling](examples/error_handling.rs) |
+| `collect_err_rs2` | Collect only the failures | [error_handling](examples/error_handling.rs) |
+
+## Resource safety
+
+Acquire, use, release — with release guaranteed even when the consumer walks
+away early.
+
+| Method | What it does | Example |
+|---|---|---|
+| `bracket_rs` | Hold a resource for as long as this stream runs; release it on any exit | [bracket_rs_example](examples/bracket_rs_example.rs) |
+| `bracket_case_rs2` | As above, telling the release function *how* it ended | [bracket_case_example](examples/bracket_case_example.rs) |
+| `try_bracket_case_rs2` | Bracket a `Result` stream, treating an `Err` as an errored exit | [resource_finalizers](examples/resource_finalizers.rs) |
+| `on_finalize_rs2` | Run an async action when the stream ends, however it ends | [resource_finalizers](examples/resource_finalizers.rs) |
+| `on_finalize_case_rs2` | As above, distinguishing completion from cancellation | [resource_finalizers](examples/resource_finalizers.rs) |
+
+The exit case is the point: a release that cannot tell completion from
+cancellation from failure cannot clean up correctly.
+
+## Collecting and metrics
+
+| Method | What it does | Example |
+|---|---|---|
+| `collect_rs2` | Collect into any `FromIterator` collection | [collecting_and_metrics](examples/collecting_and_metrics.rs) |
+| `collect_vec_with_config_rs2` | Collect into a `Vec` with a configured bound | [collecting_and_metrics](examples/collecting_and_metrics.rs) |
+| `try_collect_bounded_rs2` | Collect, failing rather than growing past a limit | — |
+| `with_metrics_rs2` | Attach throughput, count, and error metrics to a stream | [collecting_and_metrics](examples/collecting_and_metrics.rs) |
+| `with_metrics_sized_rs2` | As above, when you can supply per-item sizes for byte-rate | [collecting_and_metrics](examples/collecting_and_metrics.rs) |
+
+## Schema validation
+
+| Method | What it does | Example |
+|---|---|---|
+| `with_schema_validation_rs2` | Validate each element against a schema, dropping failures | [kafka_data_pipeline](examples/kafka_data_pipeline.rs) |
+| `try_with_schema_validation_rs2` | Validate, yielding `Result` so failures are visible | — |
+
+## Stateful operations
+
+This is what most distinguishes RS2 from the base streaming crates. Each
+operator keeps **keyed state** in a pluggable store, so it survives across
+elements the way Spark or Flink keyed state does — no external store required.
+
+`stateful_map`, `filter`, and `flat_map` hand your closure a `StateAccess`
+handle to read and write freely. `stateful_fold` and `stateful_reduce` instead
+manage the accumulator for you, so their closure is a pure
+`(state, event) -> state`.
+
+| Method | What it does | Example |
+|---|---|---|
+| `stateful_map_rs2` | Map with access to per-key state | [stateful_map_example](examples/stateful_map_example.rs) |
+| `stateful_filter_rs2` | Filter using per-key state | [stateful_filter_example](examples/stateful_filter_example.rs) |
+| `stateful_fold_rs2` | Fold per key; the accumulator is loaded and persisted for you | [state_management_example](examples/state_management_example.rs) |
+| `stateful_reduce_rs2` | Reduce per key, with the accumulator managed for you | [stateful_reduce_example](examples/stateful_reduce_example.rs) |
+| `stateful_deduplicate_rs2` | Drop repeats of a key within a TTL | [stateful_deduplicate_example](examples/stateful_deduplicate_example.rs) |
+| `stateful_window_rs2` | Windowed aggregation per key | [state_management_example](examples/state_management_example.rs) |
+| `stateful_window_rs2_advanced` | Windowed aggregation with full window configuration | [state_management_example](examples/state_management_example.rs) |
+| `stateful_join_rs2` | Join two streams on a key, with state held per side | [stateful_join_example](examples/stateful_join_example.rs) |
+| `stateful_group_by_rs2` | Group by key, carrying state per group | [stateful_group_by_example](examples/stateful_group_by_example.rs) |
+| `stateful_group_by_advanced_rs2` | Group by key with explicit group configuration | [stateful_group_by_example](examples/stateful_group_by_example.rs) |
+| `stateful_session_rs2` | Track sessions per key, closing them after inactivity | [stateful_session_example](examples/stateful_session_example.rs) |
+| `stateful_pattern_rs2` | Detect a sequence of events per key | [stateful_pattern_example](examples/stateful_pattern_example.rs) |
+| `stateful_throttle_drop_rs2` | Rate-limit per key, dropping excess events | [stateful_throttle_example](examples/stateful_throttle_example.rs) |
+
+State is kept per key until its `ttl` lapses; the default config sets no
+`max_size`, so memory grows with key cardinality unless you bound it. Operators
+sharing one custom backend should each set a `StateConfig::namespace`.
+
+State is stored through the `StateStorage` trait, so the backend is
+swappable — in-memory is the default, and
+[custom_storage_example](examples/custom_storage_example.rs) implements one
+from scratch. See also [state_storage_config](examples/state_storage_config.rs) and
+[custom_state_config_example](examples/custom_state_config_example.rs) for
+tuning TTLs, cleanup intervals, and cardinality limits.
+
+## Analytics
+
+| Method | What it does | Example |
+|---|---|---|
+| `window_by_time_rs2` | Tumbling windows over event time, with a watermark | [advanced_analytics_example](examples/advanced_analytics_example.rs) |
+| `join_with_time_window_rs2` | Join two streams whose events fall within a time window | — |
+
+## Pipes
+
+A `Pipe<I, O>` is a reusable, composable transformation — build it once, apply
+it to many streams.
+
+| Item | What it does | Example |
+|---|---|---|
+| `Pipe::new` | Wrap a function as a reusable pipe | [pipe_basic_usage](examples/pipe_basic_usage.rs) |
+| `Pipe::apply` | Run a pipe over a stream | [pipe_basic_usage](examples/pipe_basic_usage.rs) |
+| `PipeExt::compose` | Chain two pipes into one | [pipe_composing](examples/pipe_composing.rs) |
+
+## Queues
+
+A bounded or unbounded queue with a stream interface on the read side. Only
+`enqueue` is `async` — it is the one operation that can park.
+
+| Item | What it does | Example |
+|---|---|---|
+| `Queue::bounded` / `Queue::unbounded` | Create a queue | [queue_basic_usage](examples/queue_basic_usage.rs) |
+| `enqueue` | Add an item, waiting if the queue is full | [queue_producer_consumer](examples/queue_producer_consumer.rs) |
+| `try_enqueue` | Add without waiting; fails when full | [queue_message_processing](examples/queue_message_processing.rs) |
+| `dequeue` | Consume the queue as a stream | [queue_basic_usage](examples/queue_basic_usage.rs) |
+| `close` | Stop accepting items; buffered items still drain | [queue_producer_consumer](examples/queue_producer_consumer.rs) |
+
+`PriorityQueue<T, P>` adds a two-tier variant: a bounded priority buffer drained
+highest-first, ahead of a FIFO overflow queue.
+
+## Connectors
+
+Connectors move streams in and out of external systems through the
+`StreamConnector` trait — `from_source`, `to_sink`, `health_check`, `metadata`.
+
+| Item | What it does | Example |
+|---|---|---|
+| Kafka connector | Produce and consume Kafka topics | [connector_kafka](examples/connector_kafka.rs) |
+| `from_source_with_errors` | Consume, surfacing decode failures as `Err` instead of skipping | [kafka_errors_and_commits](examples/kafka_errors_and_commits.rs) |
+| `to_sink_with_errors` | Produce, handing back undeliverable items instead of dropping them | [kafka_errors_and_commits](examples/kafka_errors_and_commits.rs) |
+| `from_source_manual_commit` | Consume with manual offset commits via a `CommitHandle` | [kafka_errors_and_commits](examples/kafka_errors_and_commits.rs) |
+| Writing your own | The full contract, with every `CommonConfig` field honoured | [connector_custom](examples/connector_custom.rs) |
+
+## Performance
+
+Measured on an Apple M3 Max (16 cores), macOS 26.6.2, rustc 1.98.0, release
+profile, via Criterion.rs. Baseline saved as `v0.4.0`.
+Full tables and analysis are in [PERFORMANCE.md](PERFORMANCE.md).
+
+Reproduce with:
+
+```bash
+cargo bench
 ```
 
-This example demonstrates:
-- Creating a stream of users
-- Applying backpressure to avoid overwhelming downstream systems
-- Filtering for active users only
-- Grouping users by role
-- Processing users in parallel with bounded concurrency
-- Adding timeouts to operations
-- Collecting results
+**Read these as ratios, not guarantees.** Absolute timings move with hardware
+and load; the relationships between rows are the durable part.
+
+### Core operations
+
+| Operation | 1K items | 10K | 100K | 1M |
+|---|---|---|---|---|
+| `map_rs2` + `filter_rs2` | 4.5 µs | 41.6 µs | 384.5 µs | 3.82 ms |
+| `fold` | 3.7 µs | 36.8 µs | 366.1 µs | 3.66 ms |
+| chunk + process | 4.7 µs | 43.9 µs | 446.1 µs | 4.37 ms |
 
-## API Overview
+Throughput scales linearly with item count, as it should.
 
-### Stream Creation
+### Concurrency: the biggest lever in the library
 
-- `emit(item)` - Create a stream that emits a single element
-- `empty()` - Create an empty stream
-- `from_iter(iter)` - Create a stream from an iterator
-- `eval(future)` - Evaluate a Future and emit its output
-- `repeat(item)` - Create a stream that repeats a value
-- `emit_after(item, duration)` - Create a stream that emits a value after a delay
-- `unfold(init, f)` - Create a stream by repeatedly applying a function
+`par_eval_map_rs2` gives concurrency on a single task. That is exactly what
+I/O-bound work needs, and no help at all for CPU-bound work:
 
-#### Examples
+| Concurrency | I/O-bound | CPU-bound |
+|---|---|---|
+| 1 | 689.91 ms | 16.65 ms |
+| 2 | 325.98 ms | 17.41 ms |
+| 4 | 158.28 ms | 17.39 ms |
+| 8 | 80.53 ms | 17.40 ms |
+| 16 | 43.11 ms | 17.14 ms |
+| 32 | 24.23 ms | — |
+| 64 | 15.94 ms | — |
 
-##### Stream Creation with `emit`, `empty`, and `from_iter`
+I/O-bound: **43x faster** at concurrency 64.
+CPU-bound: **flat** — 16 concurrent futures on one task is still one thread.
 
-For examples of basic stream creation, see [examples/stream_creation_basic.rs](examples/stream_creation_basic.rs).
+For CPU-bound work reach for `map_parallel_rs2`, which uses the blocking pool:
 
-```rust
-// This example demonstrates:
-// - Creating a stream with a single element using emit()
-// - Creating an empty stream using empty()
-// - Creating a stream from an iterator using from_iter()
-// See the full code at examples/stream_creation_basic.rs
-```
+| Approach (200 CPU-bound items) | Time | vs sequential |
+|---|---|---|
+| Sequential | 20.83 ms | 1.0x |
+| `par_eval_map_rs2` | 22.97 ms | 0.91x |
+| `map_parallel_rs2` | 2.76 ms | **7.5x** |
 
-##### Async Stream Creation with `eval` and `emit_after`
+### `map_parallel_rs2`: threads are not free
 
-For examples of async stream creation, see [examples/stream_creation_async.rs](examples/stream_creation_async.rs).
+Dispatching to the blocking pool costs something per batch, so this only wins
+once the per-item work is heavy enough to cover it. Below that threshold it is
+dramatically worse than doing nothing:
 
-```rust
-// This example demonstrates:
-// - Creating a stream by evaluating a future using eval()
-// - Creating a stream that emits a value after a delay using emit_after()
-// See the full code at examples/stream_creation_async.rs
-```
+| Per-item work | Sequential | `map_parallel_rs2` | Result |
+|---|---|---|---|
+| Light — 2000 trivial items | 5.6 µs | 364.4 µs | **65x slower** |
+| Medium — 500 items | 639.3 µs | 215.8 µs | 3.0x faster |
+| Heavy — 100 items | 10.39 ms | 2.08 ms | 5.0x faster |
 
-##### Infinite Stream Creation with `repeat` and `unfold`
+The crossover sits between "light" and "medium". If each item is a few
+instructions, keep it sequential — the thread hop costs more than the work.
 
-For examples of creating infinite streams, see [examples/stream_creation_infinite.rs](examples/stream_creation_infinite.rs).
+With an explicit cap (`map_parallel_with_concurrency_rs2`):
 
-```rust
-// This example demonstrates:
-// - Creating an infinite stream that repeats a value using repeat()
-// - Creating an infinite stream by repeatedly applying a function using unfold()
-// See the full code at examples/stream_creation_infinite.rs
-```
+| Concurrency | Light (2000) | Medium (500) | Heavy (100) |
+|---|---|---|---|
+| sequential | 5.6 µs | 639.3 µs | 10.39 ms |
+| 2 | 575.8 µs | 605.1 µs | 6.20 ms |
+| 4 | 380.7 µs | 372.4 µs | 3.86 ms |
+| 8 | — | 258.2 µs | 2.15 ms |
+| 16 | — | — | 2.06 ms |
+| all cores | 364.4 µs | 215.8 µs | 2.08 ms |
 
-### Transformations
+Returns flatten past 8 even on heavy work — 5.0x on a 16-core machine, not 16x,
+because batching, dispatch, and collection are all serial. Note that a cap of 2
+barely beats sequential on medium work (605.1 µs vs 639.3 µs): too few
+threads to amortise the dispatch.
 
-- `map_rs2(f)` - Apply a function to each element
-- `filter_rs2(predicate)` - Keep only elements that satisfy the predicate
-- `flat_map_rs2(f)` - Apply a function that returns a stream to each element and flatten the results
-- `eval_map_rs2(f)` - Map elements with an async function
-- `chunk_rs2(size)` - Collect elements into chunks of the specified size
-- `take_rs2(n)` - Take the first n elements
-- `skip_rs2(n)` - Skip the first n elements
-- `distinct_rs2()` - Remove duplicate elements
-- `distinct_until_changed_rs2()` - Remove consecutive duplicate elements
-- `distinct_by_rs2(f)` - Remove duplicate elements based on a key function
-- `distinct_until_changed_by_rs2(f)` - Remove consecutive duplicate elements based on a key function
+### Backpressure strategies
 
-#### Examples
+Same 20K-item fast-producer/slow-consumer workload:
 
-##### Basic Transformations
+| Strategy | Time | Loses data? |
+|---|---|---|
+| `Block` | 230.45 ms | No |
+| `DropOldest` | 14.16 ms | Yes |
+| `DropNewest` | 14.21 ms | Yes |
 
-For examples of basic transformations, see [examples/transformations_basic.rs](examples/transformations_basic.rs).
+Dropping is ~16x faster than blocking. That is the trade, stated plainly:
+throughput or completeness.
 
-```rust
-// This example demonstrates:
-// - Mapping elements using map_rs2()
-// - Filtering elements using filter_rs2()
-// - Flattening nested streams using flat_map_rs2()
-// See the full code at examples/transformations_basic.rs
-```
+### Stateful operations
 
-##### Async Transformations
+| Operation | 1K items | 10K items |
+|---|---|---|
+| `stateful_map_rs2` | 856.9 µs | 8.55 ms |
+| `stateful_filter_rs2` | 909.8 µs | 9.27 ms |
+| `stateful_fold_rs2` | 794.3 µs | 7.93 ms |
+| `stateful_window_rs2` | 207.4 µs | 2.34 ms |
 
-For examples of async transformations, see [examples/transformations_async.rs](examples/transformations_async.rs).
+Roughly 800-900 ns per item for the keyed operators, scaling linearly — that is
+the cost of a state load and store per event. `stateful_window` is cheaper
+because it touches state once per window (ten events here) rather than once
+per item.
 
-```rust
-// This example demonstrates:
-// - Mapping elements with async functions using eval_map_rs2()
-// - Filtering elements with async predicates using eval_filter_rs2()
-// See the full code at examples/transformations_async.rs
-```
+### Ordered vs unordered
 
-##### Combining Streams
+| Workload | Ordered | Unordered |
+|---|---|---|
+| Uniform, fast | 71.0 µs | 69.6 µs |
+| Uniform, slow | 361.4 µs | 354.7 µs |
+| Variable latency | 475.0 µs | 470.7 µs |
 
-For examples of combining streams, see [examples/transformations_combining.rs](examples/transformations_combining.rs).
+Under 1.5% apart across all three. Ordering is close to free here, so choose
+`par_eval_map_unordered_rs2` for semantics, not for speed.
 
-```rust
-// This example demonstrates:
-// - Concatenating streams using concat_rs2()
-// - Merging streams using merge_rs2()
-// - Zipping streams using zip_rs2()
-// See the full code at examples/transformations_combining.rs
-```
+---
 
-##### Interleaving Streams
+## License
 
-For examples of interleaving streams, see [examples/interleave_example.rs](examples/interleave_example.rs).
-
-```rust
-// This example demonstrates:
-// - Interleaving multiple streams in round-robin fashion using interleave_rs2()
-// - Interleaving streams with different lengths
-// - Interleaving streams that emit items at different rates
-// - Using interleaving for multiplexing data sources
-// See the full code at examples/interleave_example.rs
-```
-
-##### Grouping Elements
-
-For examples of grouping elements, see [examples/transformations_grouping.rs](examples/transformations_grouping.rs) and [examples/chunk_rs2_example.rs](examples/chunk_rs2_example.rs).
-
-```rust
-// This example demonstrates:
-// - Grouping elements by key using group_by_rs2()
-// - Grouping elements into chunks using chunks_rs2()
-// - Collecting elements into chunks of specified size using chunk_rs2()
-// See the full code at examples/transformations_grouping.rs and examples/chunk_rs2_example.rs
-```
-
-##### Slicing and Windowing
-
-For examples of slicing operations, see [examples/transformations_slicing.rs](examples/transformations_slicing.rs).
-
-```rust
-// This example demonstrates:
-// - Taking elements using take_rs2()
-// - Skipping elements using skip_rs2()
-// See the full code at examples/transformations_slicing.rs
-```
-
-##### Sliding Windows
-
-For examples of sliding windows, see [examples/sliding_window_example.rs](examples/sliding_window_example.rs).
-
-```rust
-// This example demonstrates:
-// - Creating sliding windows of elements using sliding_window_rs2()
-// - Using sliding windows for time series analysis
-// - Creating phrases from sliding windows of words
-// See the full code at examples/sliding_window_example.rs
-```
-
-##### Batch Processing
-
-For examples of batch processing, see [examples/batch_process_example.rs](examples/batch_process_example.rs).
-
-```rust
-// This example demonstrates:
-// - Processing elements in batches using batch_process_rs2()
-// - Transforming batches of elements
-// - Using batch processing for database operations
-// - Combining batch processing with async operations
-// See the full code at examples/batch_process_example.rs
-```
-
-### Accumulation
-
-- `fold_rs2(init, f)` - Accumulate a value over a stream
-- `scan_rs2(init, f)` - Apply a function to each element and emit intermediate accumulated values
-- `for_each_rs2(f)` - Apply a function to each element without accumulating a result
-- `collect_rs2::<B>()` - Collect all items into a collection
-
-#### Examples
-
-##### Accumulating Values with `fold_rs2` and `scan_rs2`
-
-For examples of accumulating values, see [examples/accumulating_values.rs](examples/accumulating_values.rs).
-
-```rust
-// This example demonstrates:
-// - Accumulating values using fold_rs2()
-// - Emitting intermediate accumulated values using scan_rs2()
-// - Applying a function to each element using for_each_rs2()
-// - Collecting elements into different collections using collect_rs2()
-// See the full code at examples/accumulating_values.rs
-```
-
-### Parallel Processing
-
-- `map_parallel_rs2(f)` - Transform elements in parallel using all available CPU cores (automatic concurrency)
-- `map_parallel_with_concurrency_rs2(concurrency, f)` - Transform elements in parallel with custom concurrency control
-- `par_eval_map_rs2(concurrency, f)` - Process elements in parallel with bounded concurrency, preserving order
-- `par_eval_map_unordered_rs2(concurrency, f)` - Process elements in parallel without preserving order
-- `par_join_rs2(concurrency)` - Run multiple streams concurrently and combine their outputs
-#### When to Use Each Parallel Processing Method
-
-| Method | Best For | When to Use | Avoid When |
-|--------|----------|-------------|------------|
-| **map_parallel_rs2** | CPU-bound work | • Simple parallelization needs<br>• Balanced workloads (similar processing time)<br>• When optimal concurrency = CPU cores<br>• Mathematical calculations, data parsing | • I/O-bound operations<br>• Memory-intensive tasks<br>• Uneven workloads<br>• When you need fine-tuned concurrency |
-| **map_parallel_with_concurrency_rs2** | I/O-bound work with sync functions | • Resource-constrained environments<br>• Custom concurrency needs<br>• Network requests, file operations<br>• Mixed workloads (varying processing times) | • Simple CPU-bound work<br>• When you already have async functions<br>• When automatic concurrency is sufficient |
-| **par_eval_map_rs2** | Async operations | • Already have async functions<br>• Need custom concurrency control<br>• Want maximum control/performance<br>• API calls, database operations | • Simple synchronous operations<br>• When order doesn't matter<br>• When simpler methods would suffice |
-
-## **Quick Decision Guide:**
-
-**Start here:** Do you have async functions?
-- ✅ **Yes** → Use `par_eval_map_rs2`
-- ❌ **No** → Continue below
-
-**Is your work CPU-bound?**
-- ✅ **Yes** → Use `map_parallel_rs2`
-- ❌ **No (I/O-bound)** → Use `map_parallel_with_concurrency_rs2`
-
-**Need custom concurrency?**
-- ✅ **Yes** → Use `map_parallel_with_concurrency_rs2` or `par_eval_map_rs2`
-- ❌ **No** → Use `map_parallel_rs2`
-
-### **Concurrency Recommendations:**
-
-| **Workload Type** | **Recommended Concurrency** |
-|-------------------|------------------------------|
-| **CPU-bound** | `num_cpus::get()` (automatic in `map_parallel_rs2`) |
-| **Network I/O** | `50-200` |
-| **File I/O** | `4-16` |
-| **Database** | `10-50` (respect connection pool) |
-| **Memory-heavy** | `1-4` |
-
-**Concurrency Guidelines:**
-- **CPU-bound**: Set concurrency to number of CPU cores (`num_cpus::get()`)
-- **I/O-bound**: Use higher concurrency (10-100x CPU cores) to maximize throughput
-- **Database**: Match your connection pool size (typically 10-50)
-- **Network**: Balance between throughput and rate limits (typically 20-200)
-
-### Time-based Operations
-
-- `throttle_rs2(duration)` - Emit at most one element per duration
-- `debounce_rs2(duration)` - Emit an element after a quiet period
-- `sample_rs2(interval)` - Sample at regular intervals
-- `timeout_rs2(duration)` - Add timeout to operations
-- `tick_rs(period, item)` - Create a stream that emits a value at a fixed rate
-
-#### Examples
-
-##### Time-based Operations
-
-For examples of time-based operations, see [examples/timeout_operations.rs](examples/timeout_operations.rs) and [examples/tick_rs_example.rs](examples/tick_rs_example.rs).
-
-```rust
-// This example demonstrates:
-// - Adding timeouts to operations using timeout_rs2()
-// - Throttling a stream using throttle_rs2()
-// - Debouncing a stream using debounce_rs2()
-// - Sampling a stream at regular intervals using sample_rs2()
-// - Creating a delayed stream using emit_after()
-// - Creating a stream that emits values at a fixed rate using tick_rs()
-// See the full code at examples/timeout_operations.rs and examples/tick_rs_example.rs
-```
-
-##### Processing Elements in Parallel
-
-For examples of processing elements in parallel, see [examples/processing_elements.rs](examples/processing_elements.rs), and [examples/parallel_mapping.rs](examples/parallel_mapping.rs).
-
-```rust
-// This example demonstrates:
-// - Processing elements in parallel with bounded concurrency using par_eval_map_rs2()
-// - Processing elements in parallel without preserving order using par_eval_map_unordered_rs2()
-// - Running multiple streams concurrently using par_join_rs2()
-// - Transforming elements in parallel using all available CPU cores with map_parallel_rs2()
-// - Transforming elements in parallel with custom concurrency using map_parallel_with_concurrency_rs2()
-// See the full code at examples/processing_elements.rs and examples/parallel_mapping.rs
-```
-
-### Error Handling
-
-- `recover_rs2(f)` - Recover from errors by applying a function
-- `retry_with_policy_rs2(policy, f)` - Retry failed operations with a retry policy
-- `on_error_resume_next_rs2()` - Continue processing after errors
-
-### Resource Management
-
-- `bracket_rs2(acquire, use_fn, release)` - Safely acquire and release resources
-- `bracket_case(acquire, use_fn, release)` - Safely acquire and release resources with exit case semantics for streams of Result
-
-#### Examples
-
-##### Resource Management with `bracket_rs2` and `bracket_case`
-
-For examples of resource management, see [examples/resource_management_bracket.rs](examples/resource_management_bracket.rs), [examples/bracket_rs_example.rs](examples/bracket_rs_example.rs), and [examples/bracket_case_example.rs](examples/bracket_case_example.rs).
-
-```rust
-// This example demonstrates:
-// - Safely acquiring and releasing resources using bracket() function
-// - Safely acquiring and releasing resources using bracket_rs() extension method
-// - Safely acquiring and releasing resources with exit case semantics using bracket_case() extension method
-// - Ensuring resources are released even if an error occurs
-// See the full code at examples/resource_management_bracket.rs, examples/bracket_rs_example.rs, and examples/bracket_case_example.rs
-```
-
-### Backpressure
-
-- `auto_backpressure_rs2()` - Apply automatic backpressure
-- `auto_backpressure_with_rs2(config)` - Apply automatic backpressure with custom configuration
-- `rate_limit_backpressure_rs2(rate)` - Apply rate-limited backpressure
-- `rate_limit_backpressure(capacity)` - Apply back-pressure-aware rate limiting via bounded channel for streams of Result
-
-#### BackpressureConfig
-
-The `BackpressureConfig` struct allows you to customize how backpressure is handled in your streams:
-
-```rust
-pub struct BackpressureConfig {
-    pub strategy: BackpressureStrategy,
-    pub buffer_size: usize,
-    pub low_watermark: Option<usize>,  // Resume at this level
-    pub high_watermark: Option<usize>, // Pause at this level
-}
-```
-
-##### Parameters
-
-- **strategy**: Defines the behavior when the buffer reaches capacity:
-  - `BackpressureStrategy::DropOldest` - Discards the oldest items in the buffer when it's full
-  - `BackpressureStrategy::DropNewest` - Discards the newest incoming items when the buffer is full
-  - `BackpressureStrategy::Block` - Blocks the producer until the consumer catches up (default strategy)
-  - `BackpressureStrategy::Error` - Fails immediately when the buffer is full
-
-- **buffer_size**: The maximum number of items that can be held in the buffer. Default is 100 items.
-
-- **low_watermark**: The buffer level at which to resume processing after being paused. When the buffer level drops below this threshold, a paused producer can resume sending data. Optional, with a default value of 25 (25% of the default buffer size).
-
-- **high_watermark**: The buffer level at which to pause processing. When the buffer level exceeds this threshold, the producer may be paused to allow the consumer to catch up. Optional, with a default value of 75 (75% of the default buffer size).
-
-##### Default Configuration
-
-The default configuration uses:
-- `Block` strategy
-- Buffer size of 100 items
-- Low watermark of 25 items
-- High watermark of 75 items
-
-This creates a system that blocks producers when the buffer is full, pauses when it reaches 75% capacity, and resumes when it drops to 25% capacity.
-
-#### Examples
-
-##### Custom Backpressure
-
-For examples of custom backpressure, see [examples/custom_backpressure.rs](examples/custom_backpressure.rs) and [examples/rate_limit_backpressure_example.rs](examples/rate_limit_backpressure_example.rs).
-
-```rust
-// This example demonstrates:
-// - Applying automatic backpressure using auto_backpressure_rs2()
-// - Configuring custom backpressure strategies using auto_backpressure_with_rs2()
-// - Applying rate-limited backpressure using rate_limit_backpressure_rs2()
-// - Applying back-pressure-aware rate limiting to streams of Result using rate_limit_backpressure()
-// See the full code at examples/custom_backpressure.rs and examples/rate_limit_backpressure_example.rs
-```
-
-### Metrics and Monitoring
-
-RS2 provides built-in support for collecting metrics while processing streams, allowing you to monitor throughput, processing time, and other performance metrics.
-
-- `with_metrics_rs2(name)` - Collect metrics while processing the stream
-
-#### Available Metrics
-
-RS2 collects a comprehensive set of metrics to help you monitor and optimize your stream processing:
-
-| **Metric** | **Description** | **Use Case** |
-|------------|-----------------|--------------|
-| `name` | Identifier for the stream metrics | Distinguish between multiple streams |
-| `items_processed` | Total number of items processed by the stream | Track overall throughput |
-| `bytes_processed` | Total bytes processed by the stream | Monitor data volume |
-| `processing_time` | Total time spent processing items | Measure processing efficiency |
-| `errors` | Number of errors encountered during processing | Track error rates |
-| `retries` | Number of retry attempts | Monitor retry behavior |
-| `items_per_second` | Throughput in items per second (wall-clock time) | Compare stream performance |
-| `bytes_per_second` | Throughput in bytes per second (wall-clock time) | Measure data throughput |
-| `average_item_size` | Average size of processed items in bytes | Understand data characteristics |
-| `peak_processing_time` | Maximum processing time for any item | Identify processing bottlenecks |
-| `consecutive_errors` | Number of errors without successful processing in between | Detect error patterns |
-| `error_rate` | Ratio of errors to total operations | Monitor stream health |
-| `backpressure_events` | Number of backpressure events | Track backpressure occurrences |
-| `queue_depth` | Current depth of the processing queue | Monitor buffer utilization |
-| `health_thresholds` | Configurable thresholds for determining stream health | Set health monitoring parameters |
-
-#### Utility Methods
-
-The `StreamMetrics` struct provides several utility methods for working with metrics:
-
-- `record_item(size_bytes)` - Record a processed item with its size
-- `record_error()` - Record an error occurrence
-- `record_retry()` - Record a retry attempt
-- `record_processing_time(duration)` - Record time spent processing
-- `record_backpressure()` - Record a backpressure event
-- `update_queue_depth(depth)` - Update the current queue depth
-- `is_healthy()` - Check if the stream is healthy (low error rate)
-- `throughput_items_per_sec()` - Calculate items processed per second
-- `throughput_bytes_per_sec()` - Calculate bytes processed per second
-- `throughput_summary()` - Get a formatted summary of throughput metrics
-- `with_name(name)` - Set a name for the metrics (builder pattern)
-- `set_name(name)` - Set a name for the metrics
-- `with_health_thresholds(thresholds)` - Set health thresholds (builder pattern)
-- `set_health_thresholds(thresholds)` - Set health thresholds
-
-#### Health Monitoring
-
-RS2 provides built-in health monitoring for streams through the `HealthThresholds` configuration:
-
-- `max_error_rate` - Maximum acceptable error rate (default: 0.1 or 10%)
-- `max_consecutive_errors` - Maximum number of consecutive errors allowed (default: 5)
-
-The `is_healthy()` method uses these thresholds to determine if a stream is healthy. You can customize these thresholds using:
-
-- `HealthThresholds::default()` - Default thresholds (10% error rate, 5 consecutive errors)
-- `HealthThresholds::strict()` - Strict thresholds for critical systems (1% error rate, 2 consecutive errors)
-- `HealthThresholds::relaxed()` - Relaxed thresholds for high-throughput systems (20% error rate, 20 consecutive errors)
-- `HealthThresholds::custom(max_error_rate, max_consecutive_errors)` - Custom thresholds
-
-Example:
-```rust
-// Create metrics with strict health thresholds
-let metrics = StreamMetrics::new()
-    .with_name("critical_stream".to_string())
-    .with_health_thresholds(HealthThresholds::strict());
-
-// Or update thresholds on existing metrics
-metrics.set_health_thresholds(HealthThresholds::custom(0.05, 3));
-
-// Check if the stream is healthy
-if !metrics.is_healthy() {
-    println!("Stream health check failed: error rate = {}, consecutive errors = {}", 
-             metrics.error_rate, metrics.consecutive_errors);
-}
-```
-
-#### Examples
-
-##### Stream Metrics Collection
-
-For examples of collecting metrics from streams, see [examples/with_metrics_example.rs](examples/with_metrics_example.rs).
-
-```rust
-// This example demonstrates:
-// - Collecting metrics from streams using with_metrics_rs2()
-// - Monitoring throughput and processing time
-// - Comparing metrics for different stream transformations
-// - Collecting metrics for async operations
-// See the full code at examples/with_metrics_example.rs
-```
-Here's what your stream metrics output could look like (in examples) :
-
-<img src="docs/images/new_metrics.png" alt="Example output" width="35%">
-
-### Media Streaming
-
-RS2 includes a comprehensive media streaming system with support for file and live streaming, codec operations, chunk processing, and priority-based delivery.
-
-- **MediaStreamingService**: High-level API for media streaming
-- **MediaCodec**: Encoding and decoding of media data
-- **ChunkProcessor**: Processing pipeline for media chunks
-- **MediaPriorityQueue**: Priority-based delivery of media chunks
-
-#### Examples
-
-##### Basic File Streaming
-
-For examples of streaming media from a file, see [examples/media_streaming/basic_file_streaming.rs](examples/media_streaming/basic_file_streaming.rs).
-
-```rust
-// This example demonstrates:
-// - Creating a MediaStreamingService
-// - Configuring a media stream
-// - Starting streaming from a file
-// - Processing and displaying the media chunks
-// See the full code at examples/media_streaming/basic_file_streaming.rs
-```
-
-##### Live Streaming
-
-For examples of setting up a live stream, see [examples/media_streaming/live_streaming.rs](examples/media_streaming/live_streaming.rs).
-
-```rust
-// This example demonstrates:
-// - Creating a MediaStreamingService for live streaming
-// - Configuring a live media stream
-// - Starting a live stream
-// - Processing and displaying the media chunks
-// - Monitoring stream metrics in real-time
-// See the full code at examples/media_streaming/live_streaming.rs
-```
-
-##### Custom Codec Configuration
-
-For examples of configuring a custom codec, see [examples/media_streaming/custom_codec.rs](examples/media_streaming/custom_codec.rs).
-
-```rust
-// This example demonstrates:
-// - Creating a custom codec configuration
-// - Creating a MediaCodec with the custom configuration
-// - Using the codec to encode and decode media data
-// - Monitoring codec performance
-// See the full code at examples/media_streaming/custom_codec.rs
-```
-
-##### Handling Stream Events
-
-For examples of handling media stream events, see [examples/media_streaming/stream_events.rs](examples/media_streaming/stream_events.rs).
-
-```rust
-// This example demonstrates:
-// - Creating and handling MediaStreamEvent objects
-// - Converting events to UserActivity for analytics
-// - Processing events in a stream
-// - Implementing a simple event handler
-// See the full code at examples/media_streaming/stream_events.rs
-```
-
-For comprehensive documentation on the media streaming components, see the [Media Streaming README](docs/media_streaming_readme.md).
-
-## Connectors: External System Integration
-
-RS2 provides connectors for integrating with external systems like Kafka, databases, and more. Connectors implement the `StreamConnector` trait:
-
-```rust
-#[async_trait]
-pub trait StreamConnector<T>: Send + Sync
-where
-    T: Send + 'static,
-{
-    type Config: Send + Sync;
-    type Error: std::error::Error + Send + Sync + 'static;
-    type Metadata: Send + Sync;
-
-    async fn from_source(&self, config: Self::Config) -> Result<RS2Stream<T>, Self::Error>;
-    async fn to_sink(&self, stream: RS2Stream<T>, config: Self::Config) -> Result<Self::Metadata, Self::Error>;
-    async fn health_check(&self) -> Result<bool, Self::Error>;
-    async fn metadata(&self) -> Result<Self::Metadata, Self::Error>;
-    fn name(&self) -> &'static str;
-    fn version(&self) -> &'static str;
-}
-```
-
-#### Kafka Connector Example
-
-RS2 includes a Kafka connector that allows you to create streams from Kafka topics and send streams to Kafka topics:
-
-```rust
-// This example demonstrates how to use the Kafka connector to:
-// - Create a stream from a Kafka topic
-// - Process the stream with RS2 transformations
-// - Send the processed stream back to a different Kafka topic
-// See the full code at examples/connector_kafka.rs
-```
-
-For the complete example, see [examples/connector_kafka.rs](examples/connector_kafka.rs).
-
-#### Kafka Data Streaming Pipeline Example
-
-For a more complex example that demonstrates a complete data streaming pipeline using Kafka and rs2, see [examples/kafka_data_pipeline.rs](examples/kafka_data_pipeline.rs).
-
-```rust
-// This example demonstrates a complex data streaming pipeline using Kafka and rs2:
-// - Data Production: Generate sample user activity data and send it to a Kafka topic
-// - Data Consumption: Consume the data from Kafka using rs2 streams
-// - Data Processing: Process the data using various rs2 transformations
-//   - Parsing and validation
-//   - Enrichment with additional data
-//   - Aggregation and analytics
-//   - Filtering and transformation
-// - Result Publishing: Send the processed results back to different Kafka topics
-// - Parallel Processing: Using par_eval_map_rs2 for efficient processing
-// - Backpressure Handling: Automatic backpressure to handle fast producers
-// - Error Recovery: Fallback mechanisms for when Kafka is not available
-// See the full code at examples/kafka_data_pipeline.rs
-```
-
-### Creating Custom Connectors
-
-You can create your own connectors by implementing the `StreamConnector` trait. For a complete example of creating a custom connector, see [examples/connector_custom.rs](examples/connector_custom.rs).
-
-```rust
-// This example demonstrates how to:
-// - Create a custom connector for a hypothetical message queue
-// - Implement the StreamConnector trait
-// - Create a stream from the connector
-// - Process the stream with RS2 transformations
-// - Send the processed stream back to the connector
-// See the full code at examples/connector_custom.rs
-```
-
-## Pipelines and Schema Validation
-
-RS2 makes it easy to build robust, streaming pipelines with ergonomic composition and strong data validation guarantees.
-
-### Pipeline Builder
-
-The pipeline builder lets you compose sources, transforms, and sinks in a clear, modular way:
-
-```rust
-let pipeline = Pipeline::new()
-    .source(my_source)
-    .transform(my_transform)
-    .sink(my_sink)
-    .build();
-```
-
-You can branch, window, aggregate, and combine streams with ergonomic combinators. See [examples/kafka_data_pipeline.rs](examples/kafka_data_pipeline.rs) for a real-world, multi-branch pipeline.
-
-### Schema Validation
-
-**Schema validation** is built in. RS2 provides:
-- The `SchemaValidator` trait for pluggable validation (JSON Schema, Avro, Protobuf, custom)
-- A `JsonSchemaValidator` for validating JSON data using [JSON Schema](https://json-schema.org/)
-- The `.with_schema_validation_rs2(validator)` combinator to filter out invalid items and log errors
-- Clear error types: `SchemaError::ValidationFailed`, `SchemaError::ParseError`, etc.
-
-#### Example: Validating JSON in a Pipeline
-
-```rust
-use rs2::schema_validation::JsonSchemaValidator;
-use serde_json::json;
-
-let schema = json!({
-    "type": "object",
-    "properties": {
-        "id": {"type": "string"},
-        "value": {"type": "integer"}
-    },
-    "required": ["id", "value"]
-});
-let validator = JsonSchemaValidator::new("my-schema", schema);
-
-let validated_stream = raw_stream
-    .with_schema_validation_rs2(validator)
-    .filter_map(|json| async move { serde_json::from_str::<MyType>(&json).ok() })
-    .boxed();
-```
-
-See [examples/kafka_data_pipeline.rs](examples/kafka_data_pipeline.rs) for a full pipeline with schema validation, branching, analytics, and error handling.
-
-For comprehensive examples of JSON schema validation, see [examples/schema_validation_example.rs](examples/schema_validation_example.rs). This example demonstrates:
-- Creating JSON schemas for different data types (user events, orders, sensor data)
-- Setting up validators with various validation rules (patterns, enums, ranges)
-- Validating data and handling validation errors gracefully
-- Multi-validator logic for different data types
-- Error recovery and detailed error reporting
-
-**Extensibility:** You can implement your own `SchemaValidator` for Avro, Protobuf, or custom formats. The system is async-friendly and ready for integration with schema registries.
-
-## Pipe: Stream Transformation Functions
-
-A Pipe represents a stream transformation from one type to another. It's a function from Stream[I] to Stream[O] that can be composed with other pipes to create complex stream processing pipelines.
-
-### Pipe Methods
-
-- `Pipe::new(f)` - Create a new pipe from a function
-- `apply(input)` - Apply this pipe to a stream
-- `compose(other)` - Compose this pipe with another pipe
-
-### Utility Functions
-
-- `map(f)` - Create a pipe that applies the given function to each element
-- `filter(predicate)` - Create a pipe that filters elements based on the predicate
-- `compose(p1, p2)` - Compose two pipes together
-- `identity()` - Identity pipe that doesn't transform the stream
-
-### Examples
-
-#### Basic Pipe Usage
-
-For examples of basic pipe usage, see [examples/pipe_basic_usage.rs](examples/pipe_basic_usage.rs).
-
-```rust
-// This example demonstrates:
-// - Creating a pipe that doubles each number
-// - Applying the pipe to a stream
-// See the full code at examples/pipe_basic_usage.rs
-```
-
-#### Composing Pipes
-
-For examples of composing pipes, see [examples/pipe_composing.rs](examples/pipe_composing.rs).
-
-```rust
-// This example demonstrates:
-// - Creating pipes for different transformations
-// - Composing pipes using the compose function
-// - Composing pipes using the compose method
-// See the full code at examples/pipe_composing.rs
-```
-
-#### Real-World Example: User Data Processing Pipeline
-
-For a more complex example of using pipes to process user data, see [examples/pipe_user_data_processing.rs](examples/pipe_user_data_processing.rs).
-
-```rust
-// This example demonstrates:
-// - Creating pipes for filtering active users
-// - Creating pipes for transforming User to UserStats
-// - Composing pipes to create a processing pipeline
-// - Grouping users by login frequency
-// See the full code at examples/pipe_user_data_processing.rs
-```
-
-## Queue: Concurrent Queue with Stream Interface
-
-A Queue represents a concurrent queue with a Stream interface for dequeuing and async methods for enqueuing. It supports both bounded and unbounded queues.
-
-### Queue Types
-
-- `Queue::bounded(capacity)` - Create a new bounded queue with the given capacity
-- `Queue::unbounded()` - Create a new unbounded queue
-
-### Queue Methods
-
-- `enqueue(item)` - Enqueue an item into the queue
-- `try_enqueue(item)` - Try to enqueue an item without blocking
-- `dequeue()` - Get a stream for dequeuing items
-- `close()` - Close the queue, preventing further enqueues
-- `capacity()` - Get the capacity of the queue (None for unbounded)
-- `is_empty()` - Check if the queue is empty
-- `len()` - Get the current number of items in the queue
-
-### Examples
-
-#### Basic Queue Usage
-
-For examples of basic queue usage, see [examples/queue_basic_usage.rs](examples/queue_basic_usage.rs).
-
-```rust
-// This example demonstrates:
-// - Creating a bounded queue
-// - Enqueuing items
-// - Dequeuing items as a stream
-// See the full code at examples/queue_basic_usage.rs
-```
-
-#### Producer-Consumer Pattern
-
-For examples of using queues in a producer-consumer pattern, see [examples/queue_producer_consumer.rs](examples/queue_producer_consumer.rs).
-
-```rust
-// This example demonstrates:
-// - Creating a shared queue
-// - Spawning producer and consumer tasks
-// - Handling backpressure with bounded queues
-// See the full code at examples/queue_producer_consumer.rs
-```
+Apache-2.0. See [ContributionGuidelines.md](ContributionGuidelines.md) to
+contribute.

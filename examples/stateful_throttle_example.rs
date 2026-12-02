@@ -153,13 +153,15 @@ async fn main() {
     }
 
     // Example 4: Throttle by priority with long-lived config
-    println!("\n4. Throttle by Priority (5 requests per 3 seconds):");
+    println!("\n4. Throttle by Priority (2 requests per 3 seconds):");
     let long_lived_config = StateConfigs::long_lived();
 
     let priority_throttled = futures::stream::iter(requests.clone()).stateful_throttle_drop_rs2(
         long_lived_config,
         CustomKeyExtractor::new(|req: &Request| req.priority.to_string()),
-        5,                      // Rate limit: 5 requests per window
+        // The busiest priority has three requests, so a limit of 2 drops one.
+        // (At the old limit of 5 nothing was ever throttled: 6 in, 6 out.)
+        2,                      // Rate limit: 2 requests per window
         Duration::from_secs(3), // 3 second window
         |req| req,              // Identity function
     );
@@ -242,12 +244,12 @@ async fn main() {
     println!("  Rapid requests: 5");
     println!("  After throttling: {}", rapid_results.len());
     println!("  Throttled requests:");
-    for req in rapid_results {
+    for req in &rapid_results {
         println!("    {} at timestamp {}", req.id, req.timestamp);
     }
 
-    // Invariant for the dropping throttle: it can never emit MORE than it was
-    // given, and with a rate limit it must emit strictly fewer when the input
-    // exceeds the limit within one window.
+    // Invariant for the dropping throttle: five requests from one user inside
+    // one 100ms window, with a limit of 2, must come out as exactly 2.
+    assert_eq!(rapid_results.len(), 2, "throttle did not enforce its limit");
     println!("\n=== Stateful Throttle Example Complete ===");
 }

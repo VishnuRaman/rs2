@@ -15,7 +15,7 @@ fn fast_source(n: u32) -> RS2Stream<u32> {
 #[tokio::main]
 async fn main() {
     println!("=== Block: producer waits for the consumer (nothing is lost) ===");
-    let out = auto_backpressure_block(fast_source(50), 8)
+    let out = prefetch(fast_source(50), 8)
         .collect::<Vec<_>>()
         .await;
     assert_eq!(out.len(), 50, "Block must not drop anything");

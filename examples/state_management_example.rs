@@ -237,7 +237,7 @@ async fn main() {
             timestamp: 2000,
             data: {
                 let mut data = HashMap::new();
-                data.insert("amount".to_string(), "100.0".to_string());
+                data.insert("amount".to_string(), "900.0".to_string()); // over the 800 single-purchase threshold
                 data.insert("product".to_string(), "book".to_string());
                 data
             },
@@ -254,7 +254,7 @@ async fn main() {
             timestamp: 4000,
             data: {
                 let mut data = HashMap::new();
-                data.insert("amount".to_string(), "50.0".to_string());
+                data.insert("amount".to_string(), "250.0".to_string()); // pushes the running total past 1000
                 data.insert("product".to_string(), "magazine".to_string());
                 data
             },
@@ -324,7 +324,7 @@ async fn main() {
     }
 
     // Example 4: Window Processing
-    println!("\n4. Window Processing - Sliding window analytics");
+    println!("\n4. Window Processing - Tumbling window analytics");
     let events4 = tokio_stream::iter(vec![
         UserEvent {
             user_id: "user1".to_string(),

@@ -242,6 +242,7 @@ async fn main() {
         cleanup_interval: Duration::from_secs(15 * 60), // 15 minutes
         max_size: Some(3000),
         custom_storage: None,
+        namespace: None,
     };
 
     println!("   TTL: 3 hours");

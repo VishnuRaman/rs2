@@ -10,4 +10,4 @@ pub use connection_errors::{ConnectorError, ConnectorResult};
 pub use stream_connector::{BidirectionalConnector, CommonConfig, HealthStatus, StreamConnector};
 
 // Re-export connector implementations
-pub use kafka_connector::KafkaConnector;
+pub use kafka_connector::{KafkaConnector, SendFailure, SinkReport};

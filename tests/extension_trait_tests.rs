@@ -234,7 +234,13 @@ fn test_par_eval_map_rs2() {
         let stream = from_iter(vec![1, 2, 3, 4, 5]);
 
         let result = stream
-            .par_eval_map_rs2(2, |x| async move { x * 2 })
+            // Earlier items finish later, so order is actually under test.
+            .par_eval_map_rs2(2, |x| async move {
+                for _ in 0..(6 - x) {
+                    tokio::task::yield_now().await;
+                }
+                x * 2
+            })
             .collect::<Vec<_>>()
             .await;
 

@@ -118,7 +118,7 @@ where
         let size_ms = config.window_size.as_millis().max(1) as u64;
         let slide_ms = config.effective_slide().as_millis().max(1) as u64;
         let grace_ms =
-            (config.watermark_delay.as_millis() as u64) + (config.allowed_lateness.as_millis() as u64);
+            saturating_millis(config.watermark_delay).saturating_add(saturating_millis(config.allowed_lateness));
 
         while let Some(event) = stream.next().await {
             let event_time = timestamp_fn(&event);
@@ -149,7 +149,10 @@ where
 
                 // Too late: this window's grace has already expired, so it has
                 // been emitted (or will be with the data it had).
-                if watermark_ms > end_ms + grace_ms {
+                // `>=`, matching the emission test below. With `>` a watermark
+                // sitting exactly on `end + grace` had already emitted the
+                // window yet still admitted a late event, re-creating it.
+                if watermark_ms >= end_ms.saturating_add(grace_ms) {
                     start += slide_ms;
                     continue;
                 }
@@ -170,7 +173,7 @@ where
             // Emit windows whose end plus grace the watermark has passed.
             let mut ready: Vec<u64> = windows
                 .iter()
-                .filter(|(start, _)| watermark_ms >= *start + size_ms + grace_ms)
+                .filter(|(start, _)| watermark_ms >= start.saturating_add(size_ms).saturating_add(grace_ms))
                 .map(|(start, _)| *start)
                 .collect();
             ready.sort_unstable();
@@ -434,3 +437,10 @@ pub trait AdvancedAnalyticsExt: Stream + Send + Sized + 'static {
 }
 
 impl<S> AdvancedAnalyticsExt for S where S: Stream + Send + Sized + 'static {}
+
+/// A duration in whole milliseconds, saturating instead of wrapping:
+/// `as_millis()` is a `u128`, and `Duration::MAX` ("unlimited") must not
+/// truncate to an arbitrary small number.
+fn saturating_millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}

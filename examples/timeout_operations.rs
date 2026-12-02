@@ -49,8 +49,14 @@ fn main() {
             println!("  Operation {}: {}", id, result);
         }
 
-        // Alternative using timeout_rs2
-        println!("\n=== 2. Using timeout_rs2 ===");
+        // timeout_rs2 is NOT a drop-in alternative to the per-operation timeout
+        // above. It is a watchdog on the gap between elements: when the gap
+        // exceeds the limit it emits `Err(Timeout)` and keeps waiting, so the
+        // slow operation is not cancelled and its result still arrives later.
+        // Expect three results below for two operations — success, a timeout,
+        // then the late success. To bound (and cancel) one operation, use
+        // `tokio::time::timeout` inside `eval_map_rs2`, as in section 1.
+        println!("\n=== 2. Using timeout_rs2 (a gap watchdog, not a cancel) ===");
 
         let operations = from_iter(vec![
             (1, 50),  // Fast operation (50ms)

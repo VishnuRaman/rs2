@@ -40,7 +40,13 @@ struct DatabaseRecord {
     updated_at: u64,
 }
 
-// Simulate CPU-intensive work
+// A task dominated by WAITING (the 10ms sleep), with a little computation.
+//
+// The name is historical. The speedups this example prints come from
+// overlapping those sleeps, which is what `par_eval_map_rs2` is for: it runs
+// futures concurrently on one task. It cannot speed up work that is genuinely
+// CPU-bound — for that use `map_parallel_rs2` (blocking pool) or
+// `par_eval_map_spawned_rs2` (one task per future). See PERFORMANCE.md.
 async fn cpu_intensive_processing(user: UserProfile) -> ProcessedUser {
     let start = Instant::now();
     
@@ -296,7 +302,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("E-commerce Processing:    {:?}", order_time);
 
     println!("\n🎯 Key Takeaways:");
-    println!("• Parallel processing provides significant speedup for CPU-intensive tasks");
+    println!("• par_eval_map_rs2 overlaps waiting (I/O, sleeps): that is where the speedup above comes from");
+    println!("• For genuinely CPU-bound work use map_parallel_rs2 or par_eval_map_spawned_rs2 instead");
     println!("• Unordered processing is faster than ordered when order doesn't matter");
     println!("• Optimal concurrency depends on workload type (CPU vs I/O bound)");
     println!("• Error handling works seamlessly in parallel operations");

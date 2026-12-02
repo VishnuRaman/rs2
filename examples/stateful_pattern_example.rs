@@ -237,7 +237,23 @@ async fn main() {
 
     // Example 4: Detect multi-pattern sequences
     println!("\n4. Detect Multi-Pattern Sequences:");
-    let multi_pattern_stream = futures::stream::iter(events.clone())
+    // Patterns are assembled PER KEY (here, per IP). In the shared sample data
+    // no single IP has both a failed login and a data access, so this section
+    // could never match; give it a sequence from one IP that does.
+    let mixed_events: Vec<SecurityEvent> = [
+        ("login_failed", 3000, 2),
+        ("login_failed", 3010, 2),
+        ("data_access", 3020, 4),
+    ]
+    .into_iter()
+    .map(|(event_type, timestamp, severity)| SecurityEvent {
+        ip_address: "192.168.1.200".to_string(),
+        event_type: event_type.to_string(),
+        timestamp,
+        severity,
+    })
+    .collect();
+    let multi_pattern_stream = futures::stream::iter(mixed_events)
         .stateful_pattern_rs2(
             rs2_stream::state::StateConfig::new(),
             CustomKeyExtractor::new(|event: &SecurityEvent| event.ip_address.clone()),

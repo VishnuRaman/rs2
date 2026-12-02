@@ -25,22 +25,89 @@ use crate::stream_performance_metrics::{HealthThresholds, StreamMetrics};
 pub type RS2Stream<O> = BoxStream<'static, O>;
 
 /// Backpressure strategy for automatic flow control
+/// What to do when the buffer between a producer and a slower consumer fills.
+///
+/// RS2 streams are pull-based, so a plain pipeline is *already* paced by its
+/// consumer — nothing here is needed to avoid an unbounded producer. What these
+/// strategies add is a **bounded buffer** that lets the producer run ahead, plus
+/// a decision about what happens when that buffer is full.
+///
+/// [`Block`](Self::Block) is the do-nothing-special policy: pace the producer,
+/// which is what an unbuffered pipeline does anyway. The other three are the
+/// ones you cannot express by pulling more slowly.
 #[derive(Debug, Clone, Copy)]
 pub enum BackpressureStrategy {
-    /// Drop oldest items when buffer is full
+    /// Discard the oldest buffered item to make room for a new one.
+    ///
+    /// Lossy, and keeps the *freshest* data — the right choice for live feeds
+    /// where a stale reading is worth less than a current one.
     DropOldest,
-    /// Drop newest items when buffer is full  
+    /// Discard the incoming item and keep what is already buffered.
+    ///
+    /// Lossy, and keeps the *earliest* data.
     DropNewest,
-    /// Block producer until consumer catches up
+    /// Pace the producer to the consumer, buffering up to the configured size.
+    ///
+    /// Loses nothing. Equivalent to [`prefetch`] — and to having no buffer at
+    /// all, other than the read-ahead.
     Block,
-    /// Fail fast when the buffer is full.
+    /// Fail when the buffer is full.
     ///
     /// Only [`try_auto_backpressure_error`] can honour this, because a failure
     /// has to be expressible in the output type. Through [`auto_backpressure`],
     /// whose signature is `RS2Stream<O> -> RS2Stream<O>`, there is nowhere to
-    /// put the error and this behaves as [`BackpressureStrategy::Block`].
+    /// put the error and this behaves as [`Block`](Self::Block).
     Error,
 }
+
+/// Owns the task that drives a buffered operator's source.
+///
+/// Two things went wrong while these tasks were detached (`JoinHandle`
+/// dropped): nothing stopped one when its output stream went away — it kept
+/// the source alive, sometimes forever, and swallowed the next item — and a
+/// panic inside it was invisible, so the consumer either hung waiting for a
+/// completion signal or saw a clean but truncated stream.
+///
+/// The guard is moved into the output stream, so dropping that stream (even
+/// before its first poll) aborts the task, and [`ProducerTask::finish`]
+/// re-raises a panic to the consumer.
+struct ProducerTask(Option<tokio::task::JoinHandle<()>>);
+
+impl ProducerTask {
+    fn spawn<F>(fut: F) -> Self
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        Self(Some(spawn(fut)))
+    }
+
+    /// Wait for the task, which the caller knows has finished or is finishing,
+    /// and propagate its panic if it had one.
+    async fn finish(&mut self) {
+        if let Some(handle) = self.0.take() {
+            if let Err(e) = handle.await {
+                if e.is_panic() {
+                    std::panic::resume_unwind(e.into_panic());
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ProducerTask {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Upper bound on what any operator pre-allocates from a caller-supplied size.
+///
+/// A size argument is a *limit*, and callers pass very large ones to mean "no
+/// limit" — `usize::MAX` to `Vec::with_capacity` is a capacity-overflow panic,
+/// and a merely large one is a large allocation that may never be used.
+const PREALLOC_CAP: usize = 1024;
 
 /// Raised by [`try_auto_backpressure_error`] when the buffer overflows.
 ///
@@ -87,9 +154,17 @@ impl BackpressureConfig {
     /// plain bounded-channel behaviour is used instead. These fields were
     /// previously declared, defaulted and never read by anything, so
     /// configuring them had no effect at all.
+    ///
+    /// With **both** unset — the default — they are derived as 25% and 75% of
+    /// `buffer_size`, so raising `buffer_size` raises them with it. (They used
+    /// to default to the fixed numbers 25 and 75, which silently capped every
+    /// blocking buffer at 75 items however large `buffer_size` was.)
     pub fn watermarks(&self) -> Option<(usize, usize)> {
-        let low = self.low_watermark?;
-        let high = self.high_watermark?;
+        let (low, high) = match (self.low_watermark, self.high_watermark) {
+            (Some(low), Some(high)) => (low, high),
+            (None, None) => (self.buffer_size / 4, self.buffer_size - self.buffer_size / 4),
+            _ => return None,
+        };
         if low < high && high <= self.buffer_size {
             Some((low, high))
         } else {
@@ -103,8 +178,9 @@ impl Default for BackpressureConfig {
         Self {
             strategy: BackpressureStrategy::Block,
             buffer_size: 100,
-            low_watermark: Some(25),
-            high_watermark: Some(75),
+            // Derived from `buffer_size` (25% / 75%); see `watermarks()`.
+            low_watermark: None,
+            high_watermark: None,
         }
     }
 }
@@ -362,7 +438,7 @@ where
 {
     let n = n.max(1);
     stream! {
-        let mut buf = Vec::with_capacity(n);
+        let mut buf = Vec::with_capacity(n.min(PREALLOC_CAP));
         pin_mut!(s);
         while let Some(item) = s.next().await {
             buf.push(item);
@@ -387,7 +463,7 @@ where
     let size = size.max(1);
 
     stream! {
-        let mut buf = Vec::with_capacity(size);
+        let mut buf = Vec::with_capacity(size.min(PREALLOC_CAP));
         pin_mut!(s);
         while let Some(item) = s.next().await {
             buf.push(item);
@@ -608,7 +684,7 @@ where
     stream! {
         // `VecDeque`: the previous `Vec::remove(0)` shifted every element on
         // each item, making the operator O(n) per element.
-        let mut window: std::collections::VecDeque<T> = std::collections::VecDeque::with_capacity(size);
+        let mut window: std::collections::VecDeque<T> = std::collections::VecDeque::with_capacity(size.min(PREALLOC_CAP));
         pin_mut!(s);
 
         while let Some(item) = s.next().await {
@@ -689,7 +765,28 @@ where
 
     let metrics_clone = Arc::clone(&metrics);
 
+    /// Finalises the metrics when the stream goes away, however it goes away.
+    /// Without it a consumer that stops early (`take`, a `break`, an error)
+    /// left `processing_time` at zero and every derived rate with it.
+    struct FinalizeOnDrop(Arc<Mutex<StreamMetrics>>);
+    impl Drop for FinalizeOnDrop {
+        fn drop(&mut self) {
+            match self.0.try_lock() {
+                Ok(mut m) => m.finalize(),
+                // Someone is reading the metrics right now; finish as soon as
+                // they are done. `finalize` is idempotent.
+                Err(_) => {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let metrics = Arc::clone(&self.0);
+                        handle.spawn(async move { metrics.lock().await.finalize() });
+                    }
+                }
+            }
+        }
+    }
+
     let monitored_stream = stream! {
+        let _finalize = FinalizeOnDrop(Arc::clone(&metrics_clone));
         pin_mut!(s);
         while let Some(item) = s.next().await {
             let bytes = size_of(&item);
@@ -710,10 +807,22 @@ where
 }
 
 // ================================
-// Backpressure Management
+// Bounded buffering and overflow policy
 // ================================
 
-/// Automatic backpressure with configurable strategy
+/// Put a bounded buffer between a producer and a slower consumer, and say what
+/// happens when it fills.
+///
+/// Note what this does *not* do: it does not give the pipeline backpressure.
+/// `RS2Stream` is pull-based, so a stream with none of these applied is already
+/// paced by whatever consumes it, and a slow consumer already slows the
+/// producer. What this adds is a buffer that lets the producer run ahead by a
+/// bounded amount, together with a policy — see [`BackpressureStrategy`] — for
+/// the moment that buffer is full.
+///
+/// Reach for it when you want to decouple producer and consumer speeds, and
+/// especially when you want a *lossy* policy: shedding load is the one thing a
+/// pull-based stream cannot express on its own.
 pub fn auto_backpressure<O>(s: RS2Stream<O>, config: BackpressureConfig) -> RS2Stream<O>
 where
     O: Send + 'static,
@@ -723,14 +832,14 @@ where
         // pause and resume a producer, which the dropping strategies never do.
         BackpressureStrategy::Block => match config.watermarks() {
             Some((low, high)) => auto_backpressure_watermark(s, config.buffer_size, low, high),
-            None => auto_backpressure_block(s, config.buffer_size),
+            None => prefetch(s, config.buffer_size),
         },
         BackpressureStrategy::DropOldest => auto_backpressure_drop_oldest(s, config.buffer_size),
         BackpressureStrategy::DropNewest => auto_backpressure_drop_newest(s, config.buffer_size),
         // `RS2Stream<O>` cannot carry a failure, so this arm cannot fail fast.
         // It blocks, which is the safe reading of "do not lose data", and
         // `try_auto_backpressure_error` is the one that actually errors.
-        BackpressureStrategy::Error => auto_backpressure_block(s, config.buffer_size),
+        BackpressureStrategy::Error => prefetch(s, config.buffer_size),
     }
 }
 
@@ -762,7 +871,7 @@ where
     // the instant it paused), and `high > buffer_size` let the buffer grow past
     // the size the caller asked for.
     if low >= high || high > buffer_size {
-        return auto_backpressure_block(s, buffer_size);
+        return prefetch(s, buffer_size);
     }
 
     struct Shared<O> {
@@ -776,7 +885,7 @@ where
     }
 
     let shared = Arc::new(Shared {
-        items: Mutex::new(std::collections::VecDeque::with_capacity(buffer_size)),
+        items: Mutex::new(std::collections::VecDeque::with_capacity(high.min(PREALLOC_CAP))),
         space: tokio::sync::Notify::new(),
         ready: tokio::sync::Notify::new(),
         source_done: AtomicBool::new(false),
@@ -791,8 +900,20 @@ where
         }
     }
 
+    /// Marks the source finished however the producer task ends — normal
+    /// completion, a panic in the source, or an abort — so the consumer is
+    /// never left waiting for a signal that cannot come.
+    struct DoneGuard<O>(Arc<Shared<O>>);
+    impl<O> Drop for DoneGuard<O> {
+        fn drop(&mut self) {
+            self.0.source_done.store(true, Ordering::Release);
+            self.0.ready.notify_waiters();
+        }
+    }
+
     let producer = Arc::clone(&shared);
-    spawn(async move {
+    let task = ProducerTask::spawn(async move {
+        let _done = DoneGuard(Arc::clone(&producer));
         pin_mut!(s);
         while let Some(item) = s.next().await {
             if !producer.consumer_alive.load(Ordering::Acquire) {
@@ -809,6 +930,12 @@ where
             // At the high watermark, pause until the consumer drains to low.
             if len >= high {
                 loop {
+                    // Register BEFORE checking. `notify_waiters()` stores no
+                    // permit, so a drain that lands between reading the length
+                    // and creating this future would otherwise be lost — and
+                    // with the consumer then parked on `ready`, both sides
+                    // would wait forever.
+                    let notified = producer.space.notified();
                     if !producer.consumer_alive.load(Ordering::Acquire) {
                         return;
                     }
@@ -816,16 +943,14 @@ where
                     if len <= low {
                         break;
                     }
-                    producer.space.notified().await;
+                    notified.await;
                 }
             }
         }
-
-        producer.source_done.store(true, Ordering::Release);
-        producer.ready.notify_waiters();
     });
 
     stream! {
+        let mut task = task;
         let _guard = ConsumerGuard(Arc::clone(&shared));
 
         loop {
@@ -862,34 +987,12 @@ where
                 }
             }
         }
+        // The source is done; if it ended by panicking, say so.
+        task.finish().await;
     }
     .boxed()
 }
 
-/// Automatic backpressure with blocking strategy
-pub fn auto_backpressure_block<O>(s: RS2Stream<O>, buffer_size: usize) -> RS2Stream<O>
-where
-    O: Send + 'static,
-{
-    let (mut tx, rx): (Sender<O>, Receiver<O>) = channel(buffer_size);
-
-    spawn(async move {
-        pin_mut!(s);
-        while let Some(item) = s.next().await {
-            if tx.send(item).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    stream! {
-        let mut rx = rx;
-        while let Some(item) = rx.next().await {
-            yield item;
-        }
-    }
-        .boxed()
-}
 
 /// Shared buffer behind the dropping backpressure strategies.
 ///
@@ -946,7 +1049,17 @@ where
     let buffer = DropBuffer::new();
     let producer = Arc::clone(&buffer);
 
-    spawn(async move {
+    struct DoneGuard<O>(Arc<DropBuffer<O>>);
+    impl<O> Drop for DoneGuard<O> {
+        fn drop(&mut self) {
+            self.0.source_done.store(true, std::sync::atomic::Ordering::Release);
+            self.0.ready.notify_waiters();
+        }
+    }
+
+    let task = ProducerTask::spawn(async move {
+        // Signals completion on every exit path, a source panic included.
+        let _done = DoneGuard(Arc::clone(&producer));
         pin_mut!(s);
         while let Some(item) = s.next().await {
             if !producer.consumer_alive.load(Ordering::Acquire) {
@@ -966,12 +1079,10 @@ where
             }
             producer.ready.notify_one();
         }
-
-        producer.source_done.store(true, Ordering::Release);
-        producer.ready.notify_waiters();
     });
 
     stream! {
+        let mut task = task;
         let _guard = ConsumerGuard(Arc::clone(&buffer));
 
         loop {
@@ -1004,6 +1115,7 @@ where
                 }
             }
         }
+        task.finish().await;
     }
     .boxed()
 }
@@ -1024,31 +1136,12 @@ where
     auto_backpressure_dropping(s, buffer_size, false)
 }
 
-/// Backpressure that blocks the producer when the buffer is full.
-///
-/// Despite the name this never errors, and never did: it awaits a bounded send,
-/// so it is [`auto_backpressure_block`] under another name. `RS2Stream<O>` has
-/// nowhere to put a failure.
-///
-/// Use [`try_auto_backpressure_error`] for the fail-fast behaviour this name
-/// promises, or [`auto_backpressure_block`] if blocking is what you wanted.
-#[deprecated(
-    since = "0.4.0",
-    note = "never errored; it blocks. Use `try_auto_backpressure_error` to fail \
-            fast, or `auto_backpressure_block` for the behaviour this actually has."
-)]
-pub fn auto_backpressure_error<O>(s: RS2Stream<O>, buffer_size: usize) -> RS2Stream<O>
-where
-    O: Send + 'static,
-{
-    auto_backpressure_block(s, buffer_size)
-}
 
 /// Backpressure that fails when the buffer overflows.
 ///
 /// The producer never waits. If the consumer has fallen far enough behind that
 /// the buffer is full, the item cannot be accepted, and rather than blocking
-/// (as [`auto_backpressure_block`] does) or discarding it (as the dropping
+/// (as [`prefetch`] does) or discarding it (as the dropping
 /// strategies do) the stream reports the overflow.
 ///
 /// Items already buffered are still delivered — nothing accepted is thrown
@@ -1081,7 +1174,7 @@ where
     let overflowed = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&overflowed);
 
-    spawn(async move {
+    let task = ProducerTask::spawn(async move {
         pin_mut!(s);
         while let Some(item) = s.next().await {
             // `try_send`, not `send`: awaiting here is exactly the blocking
@@ -1098,9 +1191,11 @@ where
     });
 
     stream! {
+        let mut task = task;
         while let Some(item) = rx.recv().await {
             yield Ok(item);
         }
+        task.finish().await;
         if overflowed.load(Ordering::Acquire) {
             yield Err(BackpressureError { buffer_size: capacity });
         }
@@ -1233,15 +1328,20 @@ where
     stream! {
         pin_mut!(s1);
         pin_mut!(s2);
+        // Emit only complete pairs, as FS2 does (`zip` then flatten). Yielding
+        // the left element before knowing the right side had one left a
+        // dangling, unpaired element whenever the right side was the shorter.
         loop {
-            match s1.next().await {
-                Some(a) => yield a,
+            let a = match s1.next().await {
+                Some(a) => a,
                 None => break,
-            }
-            match s2.next().await {
-                Some(b) => yield b,
+            };
+            let b = match s2.next().await {
+                Some(b) => b,
                 None => break,
-            }
+            };
+            yield a;
+            yield b;
         }
     }
     .boxed()
@@ -1328,18 +1428,10 @@ where
     B: Send + 'static,
     O: Send + 'static,
 {
-    stream! {
-        pin_mut!(s1);
-        pin_mut!(s2);
-
-        loop {
-            match futures_util::future::join(s1.next(), s2.next()).await {
-                (Some(a), Some(b)) => yield f(a, b),
-                _ => break, // Stop when either rs2_stream ends
-            }
-        }
-    }
-    .boxed()
+    // `Zip` ends the moment either side is exhausted. Joining the two `next()`
+    // futures did not: with one side finished and the other merely pending the
+    // join never resolved, so the stream hung instead of ending.
+    s1.zip(s2).map(move |(a, b)| f(a, b)).boxed()
 }
 
 /// Emit from whichever stream produces a value first
@@ -1347,6 +1439,10 @@ where
 /// Both streams are polled concurrently and values are emitted as they arrive;
 /// when one is exhausted the other continues alone. Ties are broken in favour
 /// of `s1`, so the output is deterministic when both are ready.
+///
+/// That preference is strict: `s2` is only polled when `s1` has nothing ready,
+/// so an `s1` that is *always* ready starves `s2`. Neither stream is ever
+/// cancelled. Use [`merge`] for a fair interleaving.
 ///
 /// # Note on the name
 ///
@@ -1443,7 +1539,10 @@ where
     A: Send + 'static,
     B: Send + 'static,
 {
-    race(s1.map(Either::Left).boxed(), s2.map(Either::Right).boxed())
+    // Built on the fair `merge`, not on `race`: `race` prefers its left side
+    // whenever it is ready, which starved the right side completely behind a
+    // busy left one.
+    merge(s1.map(Either::Left), s2.map(Either::Right))
 }
 
 // ================================
@@ -1684,12 +1783,23 @@ where
     .boxed()
 }
 
-/// Prefetch a specified number of elements ahead of consumption
-/// This combinator eagerly evaluates a specified number of elements ahead of what's been requested,
-/// storing them in a buffer. This can improve performance by starting to process the next elements
-/// before they're actually needed.
+/// Let the producer run ahead of the consumer by a bounded number of elements.
 ///
-/// Backpressure is maintained by using a bounded channel with capacity equal to the prefetch count.
+/// The source is driven on its own task and its output held in a bounded
+/// buffer, so the next elements are already in hand by the time the consumer
+/// asks for them. The bound is what keeps this safe: once the buffer is full
+/// the producer parks, so a fast source cannot outrun a slow sink.
+///
+/// This is also the implementation of [`BackpressureStrategy::Block`] — pacing
+/// the producer *is* a bounded buffer with no overflow policy, so
+/// `auto_backpressure` with `Block` and `prefetch` are the same operation.
+///
+/// `prefetch_count` of 0 returns the stream untouched: no task, no buffer, and
+/// the consumer pulls directly from the source.
+///
+/// The buffer is a floor rather than an exact cap — the channel gives the
+/// sender a slot of its own, so the producer can be one element further ahead
+/// than the number requested.
 pub fn prefetch<O>(s: RS2Stream<O>, prefetch_count: usize) -> RS2Stream<O>
 where
     O: Send + 'static,
@@ -1698,9 +1808,11 @@ where
         return s;
     }
 
-    let (mut tx, rx): (Sender<O>, Receiver<O>) = channel(prefetch_count);
+    // futures-channel rejects sizes near `usize::MAX`; a caller asking for
+    // "as much as possible" gets a very large buffer instead of a panic.
+    let (mut tx, rx): (Sender<O>, Receiver<O>) = channel(prefetch_count.min(usize::MAX >> 4));
 
-    spawn(async move {
+    let task = ProducerTask::spawn(async move {
         pin_mut!(s);
         while let Some(item) = s.next().await {
             if tx.send(item).await.is_err() {
@@ -1710,10 +1822,16 @@ where
     });
 
     stream! {
+        // Owned by the stream: dropping the output aborts the producer rather
+        // than leaving it parked on the source until one more item turns up.
+        let mut task = task;
         let mut rx = rx;
         while let Some(item) = rx.next().await {
             yield item;
         }
+        // The channel closed. If that was the source panicking, re-raise it —
+        // otherwise a panic looks exactly like a normal, shorter stream.
+        task.finish().await;
     }
     .boxed()
 }
@@ -1730,7 +1848,7 @@ where
 /// Contrast with [`metered`], which spaces items *evenly* (one per interval,
 /// no bursts), and [`throttle`], its per-item cousin. Historical note: this
 /// function used to take `(stream, capacity)` and did no rate limiting at all
-/// — it was `auto_backpressure_block` under a misleading name. The signature
+/// — it was a plain bounded buffer under a misleading name. The signature
 /// change makes every old call a compile error rather than a silent behaviour
 /// change.
 pub fn rate_limit_backpressure<O>(s: RS2Stream<O>, items: usize, per: Duration) -> RS2Stream<O>
@@ -1757,7 +1875,14 @@ where
             }
 
             if in_window == items {
-                let next = window_start.unwrap() + per;
+                let next = match window_start.unwrap().checked_add(per) {
+                    Some(next) => next,
+                    // A window too long to represent never rolls over.
+                    None => {
+                        std::future::pending::<()>().await;
+                        unreachable!()
+                    }
+                };
                 tokio::time::sleep_until(next).await;
                 window_start = Some(next);
                 in_window = 0;
@@ -1790,15 +1915,23 @@ where
 {
     stream! {
         pin_mut!(s);
-        // Sleep *before* each item except the first, rather than after every
-        // item. Sleeping afterwards added a full `duration` to stream
-        // completion, after the last item had already been emitted.
-        let mut first = true;
+        // Wait out what is left of the period since the previous emission,
+        // before each item except the first. Measuring from the previous
+        // emission (not from when this item arrived) matters for a source that
+        // is already slower than the limit: it must pass through undelayed.
+        // And waiting before the item rather than after it keeps a trailing
+        // `duration` off the end of the stream.
+        let mut last_emit: Option<tokio::time::Instant> = None;
         while let Some(item) = s.next().await {
-            if !first {
-                sleep(duration).await;
+            if let Some(last) = last_emit {
+                // `checked_add`: a period too long to represent (`Duration::MAX`
+                // for "never") must wait forever, not panic on the addition.
+                match last.checked_add(duration) {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
             }
-            first = false;
+            last_emit = Some(tokio::time::Instant::now());
             yield item;
         }
     }
@@ -1878,7 +2011,10 @@ where
 
     stream! {
         pin_mut!(s);
-        let mut buf: Vec<O> = Vec::with_capacity(chunk_size);
+        // Not `with_capacity(chunk_size)`: the bound is often huge on purpose
+        // ("flush on the timer only"), and `usize::MAX` aborts with a capacity
+        // overflow.
+        let mut buf: Vec<O> = Vec::new();
         let mut source_done = false;
 
         while !source_done {
@@ -1894,9 +2030,16 @@ where
                 }
             }
 
-            let deadline = tokio::time::Instant::now() + timeout;
+            // `None` = a timeout too long to represent (`Duration::MAX`, used to
+            // mean "flush on size only"): wait without a deadline rather than
+            // panic adding it to `now`.
+            let deadline = tokio::time::Instant::now().checked_add(timeout);
             while buf.len() < chunk_size {
-                match tokio::time::timeout_at(deadline, s.next()).await {
+                let next = match deadline {
+                    Some(deadline) => tokio::time::timeout_at(deadline, s.next()).await,
+                    None => Ok(s.next().await),
+                };
+                match next {
                     Ok(Some(item)) => buf.push(item),
                     Ok(None) => {
                         source_done = true;
@@ -1908,7 +2051,6 @@ where
 
             if !buf.is_empty() {
                 yield std::mem::take(&mut buf);
-                buf.reserve(chunk_size);
             }
         }
 
@@ -1951,7 +2093,7 @@ where
     I: Send + 'static,
 {
     let concurrency = concurrency.max(1);
-    let buffered_stream = auto_backpressure_block(s, concurrency * 2);
+    let buffered_stream = prefetch(s, concurrency.saturating_mul(2));
     buffered_stream.map(f).buffered(concurrency).boxed()
 }
 
@@ -1968,7 +2110,7 @@ where
     I: Send + 'static,
 {
     let concurrency = concurrency.max(1);
-    let buffered_stream = auto_backpressure_block(s, concurrency * 2);
+    let buffered_stream = prefetch(s, concurrency.saturating_mul(2));
     buffered_stream.map(f).buffer_unordered(concurrency).boxed()
 }
 
@@ -1999,13 +2141,37 @@ where
     O: Send + 'static,
 {
     let concurrency = concurrency.max(1);
-    let buffered_stream = auto_backpressure_block(s, concurrency * 2);
+    let buffered_stream = prefetch(s, concurrency.saturating_mul(2));
     buffered_stream.flatten_unordered(concurrency).boxed()
 }
 
 // ================================
 // Resource Management
 // ================================
+
+/// Run a release future so that dropping the caller cannot cancel it.
+///
+/// By the time release is awaited the guard has been disarmed, so if the
+/// stream were dropped part-way through an inline `release.await` — a
+/// `timeout` around the consumer, a `select!`, a task abort — the release
+/// would stop half-finished and nothing would be left to resume it. Running it
+/// on its own task means a drop here only stops *waiting* for it.
+async fn run_release_to_completion<R>(release: R)
+where
+    R: Future<Output = ()> + Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            if let Err(e) = handle.spawn(release).await {
+                if e.is_panic() {
+                    std::panic::resume_unwind(e.into_panic());
+                }
+            }
+        }
+        // No Tokio runtime to hand it to: await it in place.
+        Err(_) => release.await,
+    }
+}
 
 /// Guard that guarantees a bracket's release runs exactly once.
 ///
@@ -2039,7 +2205,7 @@ where
     /// Await the release future now. Disarms the `Drop` fallback.
     async fn release_now(mut self) {
         if let (Some(resource), Some(release)) = (self.resource.take(), self.release.take()) {
-            release(resource).await;
+            run_release_to_completion(release(resource)).await;
         }
     }
 }
@@ -2143,7 +2309,7 @@ where
     async fn release_with(mut self, case: ExitCase<E>) {
         self.outcome = Some(case.clone());
         if let (Some(resource), Some(release)) = (self.resource.take(), self.release.take()) {
-            release(resource, case).await;
+            run_release_to_completion(release(resource, case)).await;
         }
     }
 }
@@ -2250,7 +2416,7 @@ where
 {
     stream! {
         let resource = acquire.await;
-        let guard = ReleaseCaseGuard::new(resource.clone(), release);
+        let mut guard = ReleaseCaseGuard::new(resource.clone(), release);
 
         let stream = use_fn(resource);
         pin_mut!(stream);
@@ -2261,6 +2427,13 @@ where
                 Ok(value) => yield Ok(value),
                 Err(e) => {
                     failure = Some(e.clone());
+                    // Record the outcome BEFORE yielding. A consumer that
+                    // short-circuits (`try_collect`, `try_next()?`) drops the
+                    // stream while it is suspended at this yield, and `Drop`
+                    // can only report what the guard already knows — without
+                    // this it reported `Canceled` for the commonest way of
+                    // consuming a fallible stream.
+                    guard.outcome = Some(ExitCase::Errored(e.clone()));
                     yield Err(e);
                     break;
                 }

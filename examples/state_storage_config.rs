@@ -1,4 +1,5 @@
-//! Configuring state storage: TTL, size caps, cleanup, and custom backends.
+//! Configuring state storage: TTL, size caps, cleanup, and building a backend.
+//! (For plugging in your own backend see `custom_storage_example`.)
 //!
 //! Run with: `cargo run --example state_storage_config`
 
@@ -36,8 +37,11 @@ async fn main() {
     println!();
 
     println!("=== create_storage_arc / create_storage: build the backend ===");
-    // The stateful operators call this for you; do it by hand when you want
-    // to share one backend or inspect it.
+    // The stateful operators call this for you. Note that for the in-memory
+    // type every call builds a FRESH, independent store — `shared` and `owned`
+    // below are unrelated, and no operator given `config` will ever see what is
+    // written to them. To share one backend between operators, or to inspect an
+    // operator's state, pass it in with `StateConfig::with_custom_storage(arc)`.
     let shared = config.create_storage_arc();
     shared.set("user:1", b"payload").await.unwrap();
     println!("  via Arc backend  -> {:?}", shared.get("user:1").await.map(|v| v.len()));
